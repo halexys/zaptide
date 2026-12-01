@@ -42,7 +42,13 @@ impl NativeApplication {
             .and_then(|id| self.chat_snapshots.iter().find(|chat| chat.id == id))
             .map(std::rc::Rc::as_ref);
         ComposerState {
-            active: self.open_chat.active_chat.is_some() && self.message_selection.is_none(),
+            // Nobody posts to a channel from a linked device, so it gets no composer.
+            active: self
+                .open_chat
+                .active_chat
+                .as_deref()
+                .is_some_and(|id| !crate::model::ChatKind::is_channel_id(id))
+                && self.message_selection.is_none(),
             recording: self.recording_active(),
             recording_blink: self.recording_blink(),
             recording_time: self.recording_time(),
