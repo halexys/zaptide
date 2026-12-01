@@ -42,12 +42,13 @@ impl NativeApplication {
             .and_then(|id| self.chat_snapshots.iter().find(|chat| chat.id == id))
             .map(std::rc::Rc::as_ref);
         ComposerState {
-            // Nobody posts to a channel from a linked device, so it gets no composer.
+            // Channels and announcement groups we cannot post to get no composer.
             active: self
                 .open_chat
                 .active_chat
                 .as_deref()
                 .is_some_and(|id| !crate::model::ChatKind::is_channel_id(id))
+                && !chat.is_some_and(|chat| chat.read_only)
                 && self.message_selection.is_none(),
             recording: self.recording_active(),
             recording_blink: self.recording_blink(),
