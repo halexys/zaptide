@@ -671,6 +671,8 @@ pub enum ChatFilterInput {
     Unread(bool),
     Pinned(bool),
     Archived(bool),
+    /// Switch between the chat sections and the channels tab.
+    Channels(bool),
     Muted(bool),
     Kind(crate::native_chat_list::ChatKindFilter),
 }
@@ -1490,6 +1492,9 @@ impl SimpleComponent for NativeApplication {
                 }
                 SidebarOutput::SetChatKindFilter(kind) => {
                     Input::Filter(ChatFilterInput::Kind(kind))
+                }
+                SidebarOutput::SetChannelsFilter(active) => {
+                    Input::Filter(ChatFilterInput::Channels(active))
                 }
                 SidebarOutput::SetArchivedFilter(active) => {
                     Input::Filter(ChatFilterInput::Archived(active))

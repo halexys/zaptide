@@ -2727,6 +2727,21 @@ msgstr ""
 "GStreamer (gst-plugins-good)"
 
 #, fuzzy
+msgid "Channels"
+msgstr "Canales"
+
+msgid "Search channels"
+msgstr "Buscar canales"
+
+msgid "No Channels"
+msgstr "Sin canales"
+
+msgid "No channels match this search or filter."
+msgstr "Ningún canal coincide con esta búsqueda o filtro."
+
+msgid "Channels you follow on your phone appear here."
+msgstr "Aquí aparecen los canales que sigues en el móvil."
+
 #~ msgid "New list"
 #~ msgstr "Nueva línea"
 

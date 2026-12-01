@@ -269,8 +269,9 @@ impl NativeApplication {
         self.focus_composer();
     }
 
-    pub(super) fn reset_chat_filters(&mut self, archived: bool) {
+    pub(super) fn reset_chat_filters(&mut self, archived: bool, channels: bool) {
         self.chat_filters = crate::native_chat_list::ChatListFilters {
+            channels,
             archive: if archived {
                 crate::native_chat_list::ArchiveFilter::Only
             } else {
@@ -739,16 +740,55 @@ impl NativeApplication {
     pub(super) fn archived_unread_count(&self) -> usize {
         self.chat_snapshots
             .iter()
-            .filter(|chat| chat.archived && !chat.locked && chat.unread > 0)
+            .filter(|chat| {
+                chat.archived
+                    && !chat.locked
+                    && chat.unread > 0
+                    && !crate::model::ChatKind::is_channel_id(&chat.id)
+            })
+            .count()
+    }
+
+    /// Unread channels, archived or not; they only show in the channels tab.
+    pub(super) fn channels_unread_count(&self) -> usize {
+        self.chat_snapshots
+            .iter()
+            .filter(|chat| {
+                crate::model::ChatKind::is_channel_id(&chat.id) && !chat.locked && chat.unread > 0
+            })
+            .count()
+    }
+
+    /// Unread chats in the main section, shown on its tab while another is open.
+    pub(super) fn chats_unread_count(&self) -> usize {
+        self.chat_snapshots
+            .iter()
+            .filter(|chat| {
+                !crate::model::ChatKind::is_channel_id(&chat.id)
+                    && !chat.archived
+                    && !chat.locked
+                    && chat.unread > 0
+            })
             .count()
     }
 
     pub(super) fn showing_archived(&self) -> bool {
-        self.chat_filters.archive == crate::native_chat_list::ArchiveFilter::Only
+        !self.chat_filters.channels
+            && self.chat_filters.archive == crate::native_chat_list::ArchiveFilter::Only
+    }
+
+    pub(super) fn showing_channels(&self) -> bool {
+        self.chat_filters.channels
     }
 
     fn leaves_section(&self, chat: &crate::model::Chat) -> bool {
-        chat.locked || chat.archived != self.showing_archived()
+        if chat.locked {
+            return true;
+        }
+        if crate::model::ChatKind::is_channel_id(&chat.id) != self.showing_channels() {
+            return true;
+        }
+        !self.showing_channels() && chat.archived != self.showing_archived()
     }
 
     /// Whether a search or filter pill, rather than an empty section, hides chats.
@@ -764,6 +804,13 @@ impl NativeApplication {
     }
 
     pub(super) fn chat_list_empty_title(&self) -> String {
+        if self.showing_channels() {
+            return if self.chat_list_narrowed() {
+                gettext("No Results")
+            } else {
+                gettext("No Channels")
+            };
+        }
         match (!self.chat_list_narrowed(), self.showing_archived()) {
             (false, _) => gettext("No Results"),
             (true, true) => gettext("No Archived Chats"),
@@ -772,6 +819,13 @@ impl NativeApplication {
     }
 
     pub(super) fn chat_list_empty_description(&self) -> String {
+        if self.showing_channels() {
+            return if self.chat_list_narrowed() {
+                gettext("No channels match this search or filter.")
+            } else {
+                gettext("Channels you follow on your phone appear here.")
+            };
+        }
         match (!self.chat_list_narrowed(), self.showing_archived()) {
             (false, _) => gettext("No chats match this search or filter."),
             (true, true) => gettext("Archived conversations appear here."),

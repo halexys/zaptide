@@ -45,6 +45,7 @@ mod filter_transition_tests {
             pinned_only: true,
             private_only: true,
             groups_only: true,
+            channels: false,
             archive: ArchiveFilter::Only,
             muted: MutedFilter::Only,
         };
@@ -62,6 +63,7 @@ mod filter_transition_tests {
                     pinned_only: true,
                     private_only,
                     groups_only,
+                    channels: false,
                     archive: ArchiveFilter::Only,
                     muted: MutedFilter::Only,
                 }
@@ -88,6 +90,7 @@ impl ChatFilterInput {
                     ArchiveFilter::Exclude
                 };
             }
+            Self::Channels(enabled) => filters.channels = enabled,
             Self::Muted(enabled) => {
                 filters.muted = if enabled {
                     MutedFilter::Only
@@ -981,7 +984,8 @@ impl NativeApplication {
                     .chat_snapshots
                     .iter()
                     .any(|known| known.id == chat && known.archived);
-                self.reset_chat_filters(archived);
+                let channel = crate::model::ChatKind::is_channel_id(&chat);
+                self.reset_chat_filters(archived && !channel, channel);
                 self.sync_chat_projection();
                 if let Some(position) = self.chat_ids.iter().position(|id| id == &chat) {
                     self.select_chat(position as u32);

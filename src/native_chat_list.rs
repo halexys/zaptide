@@ -52,6 +52,9 @@ pub struct ChatListFilters {
     pub pinned_only: bool,
     pub private_only: bool,
     pub groups_only: bool,
+    /// Show the channels tab: channels only, archived or not. When false,
+    /// channels never appear in the chat sections.
+    pub channels: bool,
     pub archive: ArchiveFilter,
     pub muted: MutedFilter,
 }
@@ -148,10 +151,12 @@ impl ChatListProjection {
                 && (!self.filters.pinned_only || chat.pinned)
                 && (!self.filters.private_only || chat.kind == crate::model::ChatKind::Direct)
                 && (!self.filters.groups_only || chat.kind == crate::model::ChatKind::Group)
-                && match self.filters.archive {
-                    ArchiveFilter::Exclude => !chat.archived,
-                    ArchiveFilter::Only => chat.archived,
-                }
+                && crate::model::ChatKind::is_channel_id(&chat.id) == self.filters.channels
+                && (self.filters.channels
+                    || match self.filters.archive {
+                        ArchiveFilter::Exclude => !chat.archived,
+                        ArchiveFilter::Only => chat.archived,
+                    })
                 && match self.filters.muted {
                     MutedFilter::All => true,
                     MutedFilter::Only => chat.muted(now),
@@ -344,6 +349,35 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(ids(&projection), ["123@g.us"]);
+    }
+
+    #[test]
+    fn channels_live_only_in_their_own_tab() {
+        let mut archived_channel = chat("2@newsletter", "Archived channel");
+        archived_channel.archived = true;
+        let mut projection = projection([
+            chat("one@s.whatsapp.net", "Private"),
+            chat("123@g.us", "Group"),
+            chat("1@newsletter", "Channel"),
+            archived_channel,
+            chat("9@broadcast", "Broadcast list"),
+        ]);
+        assert_eq!(
+            ids(&projection),
+            ["one@s.whatsapp.net", "123@g.us", "9@broadcast"]
+        );
+        projection.set_filters(ChatListFilters {
+            archive: ArchiveFilter::Only,
+            ..Default::default()
+        });
+        assert!(ids(&projection).is_empty());
+        projection.set_filters(ChatListFilters {
+            channels: true,
+            ..Default::default()
+        });
+        assert_eq!(ids(&projection), ["1@newsletter", "2@newsletter"]);
+        projection.set_query("archived");
+        assert_eq!(ids(&projection), ["2@newsletter"]);
     }
 
     #[test]

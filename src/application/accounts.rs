@@ -670,7 +670,7 @@ impl NativeApplication {
         self.transcript_requests.initial = None;
         self.transcript_requests.older = None;
         self.chat_ids.clear();
-        self.reset_chat_filters(false);
+        self.reset_chat_filters(false, false);
         self.open_chat.reset_messages();
         self.messages.clear();
         self.presence.clear();

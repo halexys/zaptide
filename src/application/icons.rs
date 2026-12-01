@@ -6,6 +6,9 @@ use super::*;
 /// GTK recolour it with the theme.
 pub(super) const FILTER_ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M2.5 2h11a1 1 0 0 1 .78 1.63L10 8.98V13a1 1 0 0 1-.55.9l-2 1A1 1 0 0 1 6 14V8.98L1.72 3.63A1 1 0 0 1 2.5 2z" fill="#2e3436"/></svg>"##;
 
+/// A megaphone for the channels tab; Adwaita has no channel icon.
+pub(super) const CHANNEL_ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M11.4 2.1a.75.75 0 0 1 .35.64v10.52a.75.75 0 0 1-1.1.66L4.6 10.75H4.1l.83 2.9a.75.75 0 0 1-.72.95H2.95a.75.75 0 0 1-.72-.54L1.2 10.6A1.75 1.75 0 0 1 .25 9V7A1.75 1.75 0 0 1 2 5.25h2.6l6.05-3.17a.75.75 0 0 1 .75.02zM13.6 5.3a.75.75 0 0 1 1.04.2 4.5 4.5 0 0 1 0 5 .75.75 0 1 1-1.24-.84 3 3 0 0 0 0-3.32.75.75 0 0 1 .2-1.04z" fill="#2e3436"/></svg>"##;
+
 /// The app's symbolic icon, drawn in the tray. The names match the copies
 /// the Flatpak exports to the host's icon theme.
 pub(super) const TRAY_ICON: &str = include_str!("../../data/icons/zaptide-symbolic.svg");
@@ -30,6 +33,7 @@ pub(super) fn install_icons(dir: &std::path::Path) {
     let icons = [
         ("dev.luminusos.ZapTide.svg", APP_ICON),
         ("zaptide-filter-symbolic.svg", FILTER_ICON),
+        ("zaptide-channel-symbolic.svg", CHANNEL_ICON),
     ];
     write_icons(dir, tray.iter().chain(&icons));
     // Trays draw a symbolic icon at the panel's size and colour only when

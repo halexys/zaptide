@@ -79,6 +79,12 @@ pub enum ChatKind {
 }
 
 impl ChatKind {
+    /// Whether `id` is a WhatsApp channel (newsletter), as opposed to a
+    /// broadcast list the user sends to.
+    pub fn is_channel_id(id: &str) -> bool {
+        id.rsplit('@').next() == Some("newsletter")
+    }
+
     pub fn from_id(id: &str) -> Self {
         match id.rsplit('@').next() {
             Some("g.us") => Self::Group,

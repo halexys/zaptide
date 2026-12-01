@@ -19,6 +19,11 @@ pub(super) struct SidebarState {
     pub(super) selected_list_empty: bool,
     pub(super) archived: bool,
     pub(super) archived_unread: usize,
+    /// The channels tab is open.
+    pub(super) channels: bool,
+    pub(super) channels_unread: usize,
+    /// Unread chats in the main section, shown while another tab is open.
+    pub(super) chats_unread: usize,
     pub(super) calls: bool,
     pub(super) calls_unseen: usize,
     pub(super) calls_empty: bool,
@@ -40,6 +45,9 @@ impl Default for SidebarState {
             selected_list_empty: false,
             archived: false,
             archived_unread: 0,
+            channels: false,
+            channels_unread: 0,
+            chats_unread: 0,
             calls: false,
             calls_unseen: 0,
             calls_empty: true,
@@ -84,6 +92,7 @@ pub(super) enum SidebarOutput {
     SetPinnedFilter(bool),
     SetChatKindFilter(crate::native_chat_list::ChatKindFilter),
     SetArchivedFilter(bool),
+    SetChannelsFilter(bool),
     SetMutedFilter(bool),
     SetCustomList(crate::account::AccountId, Option<String>),
     ManageLists(crate::account::AccountId, gtk::MenuButton),
@@ -202,7 +211,12 @@ impl SimpleComponent for Sidebar {
                     #[name = "search_entry"]
                     append = &gtk::SearchEntry {
                         set_hexpand: true,
-                        set_placeholder_text: Some(&gettext("Search chats")),
+                        #[watch]
+                        set_placeholder_text: Some(&if model.state.channels {
+                            gettext("Search channels")
+                        } else {
+                            gettext("Search chats")
+                        }),
                         connect_search_changed[sender] => move |entry| {
                             sender.output(SidebarOutput::SearchChats(entry.text().to_string())).unwrap();
                         },
@@ -383,8 +397,48 @@ impl SimpleComponent for Sidebar {
                         add_css_class: "flat",
                         add = adw::Toggle {
                             set_name: Some("chats"),
-                            set_icon_name: Some("user-available-symbolic"),
                             set_tooltip: "Chats",
+                            #[wrap(Some)]
+                            set_child = &gtk::Box {
+                                set_spacing: 6,
+                                set_halign: gtk::Align::Center,
+                                append = &gtk::Image {
+                                    set_icon_name: Some("user-available-symbolic"),
+                                },
+                                append = &gtk::Label {
+                                    add_css_class: "zaptide-unread-pill",
+                                    add_css_class: "compact",
+                                    set_valign: gtk::Align::Center,
+                                    #[watch]
+                                    set_visible: model.state.chats_unread > 0
+                                        && (model.state.channels || model.state.archived || model.state.calls),
+                                    #[watch]
+                                    set_label: &model.state.chats_unread.to_string(),
+                                },
+                            },
+                        },
+                        add = adw::Toggle {
+                            set_name: Some("channels"),
+                            set_label: Some(&gettext("Channels")),
+                            set_tooltip: "Channels",
+                            #[wrap(Some)]
+                            set_child = &gtk::Box {
+                                set_spacing: 6,
+                                set_halign: gtk::Align::Center,
+                                append = &gtk::Image {
+                                    set_icon_name: Some("zaptide-channel-symbolic"),
+                                },
+                                append = &gtk::Label {
+                                    add_css_class: "zaptide-unread-pill",
+                                    add_css_class: "muted",
+                                    add_css_class: "compact",
+                                    set_valign: gtk::Align::Center,
+                                    #[watch]
+                                    set_visible: model.state.channels_unread > 0,
+                                    #[watch]
+                                    set_label: &model.state.channels_unread.to_string(),
+                                },
+                            },
                         },
                         add = adw::Toggle {
                             set_name: Some("archived"),
@@ -436,10 +490,11 @@ impl SimpleComponent for Sidebar {
                         // two stale values would overwrite each other forever.
                         #[watch]
                         #[block_signal(section_handler)]
-                        set_active_name: Some(if model.state.calls { "calls" } else if model.state.archived { "archived" } else { "chats" }),
+                        set_active_name: Some(if model.state.calls { "calls" } else if model.state.channels { "channels" } else if model.state.archived { "archived" } else { "chats" }),
                         connect_active_name_notify[sender] => move |group| {
                             let name = group.active_name();
                             sender.output(SidebarOutput::ShowCalls(name.as_deref() == Some("calls"))).unwrap();
+                            sender.output(SidebarOutput::SetChannelsFilter(name.as_deref() == Some("channels"))).unwrap();
                             sender.output(SidebarOutput::SetArchivedFilter(name.as_deref() == Some("archived"))).unwrap();
                         } @section_handler,
                     },
