@@ -50,12 +50,11 @@ pub(super) fn watch(sender: ComponentSender<NativeApplication>) {
     });
 }
 
+/// A default route counts as online. `Limited` is not offline: where
+/// NetworkManager's connectivity check cannot reach its server (blocked
+/// regions, some VPNs), it reports `Limited` for a working connection.
 fn is_online(monitor: &gio::NetworkMonitor) -> bool {
-    monitor.is_network_available()
-        && !matches!(
-            monitor.connectivity(),
-            gio::NetworkConnectivity::Local | gio::NetworkConnectivity::Limited
-        )
+    monitor.is_network_available() && monitor.connectivity() != gio::NetworkConnectivity::Local
 }
 
 /// Whether a network change should reconnect an account in `link` state.
