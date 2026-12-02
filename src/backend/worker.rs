@@ -131,7 +131,7 @@ const MAX_EARLY_HISTORY_IDS: usize = 16;
 /// Sticker download batch size for the picker.
 const STICKER_FETCH_LIMIT: usize = 40;
 /// Bump to re-derive stored rows after `classify` or `thumbnail_of` change.
-const DERIVED_VERSION: &str = "9";
+const DERIVED_VERSION: &str = "10";
 /// Rows visited per maintenance step; bounds how long a queued event waits.
 const MAINTENANCE_BATCH: usize = 256;
 /// Turns handled while maintenance waits before one step runs regardless,
@@ -2213,6 +2213,8 @@ fn context_of(base: &wa::Message) -> Option<&wa::ContextInfo> {
         .as_option()
         .or(base.poll_creation_message_v2.as_option())
         .or(base.poll_creation_message_v3.as_option())
+        .or(base.poll_creation_message_v5.as_option())
+        .or(base.poll_creation_message_v6.as_option())
     {
         return poll.context_info.as_option();
     }

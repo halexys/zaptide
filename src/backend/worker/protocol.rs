@@ -51,6 +51,12 @@ fn peel_wrappers(message: &wa::Message) -> (&wa::Message, bool) {
             &current.associated_child_message,
             &current.spoiler_message,
             &current.lottie_sticker_message,
+            // Channel posts: questions, scheduled posts and newer poll
+            // wrappers carry an ordinary message inside.
+            &current.question_message,
+            &current.newsletter_scheduled_message,
+            &current.poll_creation_message_v4,
+            &current.poll_creation_option_image_message,
         ]
         .into_iter()
         .find_map(|wrapper| wrapper.as_option()?.message.as_option());
@@ -209,6 +215,8 @@ pub(super) fn classify(message: &wa::Message) -> Option<Content> {
         .as_option()
         .or(base.poll_creation_message_v2.as_option())
         .or(base.poll_creation_message_v3.as_option())
+        .or(base.poll_creation_message_v5.as_option())
+        .or(base.poll_creation_message_v6.as_option())
     {
         return Some(Content::Poll {
             question: non_empty(&poll.name).unwrap_or_else(|| "Poll".to_owned()),
@@ -229,6 +237,40 @@ pub(super) fn classify(message: &wa::Message) -> Option<Content> {
             what: what.to_owned(),
         })
     };
+    if let Some(snapshot) = base
+        .poll_result_snapshot_message
+        .as_option()
+        .or(base.poll_result_snapshot_message_v3.as_option())
+    {
+        let mut text = format!(
+            "📊 {}",
+            non_empty(&snapshot.name).unwrap_or_else(|| "Poll results".to_owned())
+        );
+        for vote in snapshot.poll_votes.iter().take(MAX_INTERACTIVE_ITEMS) {
+            if let Some(option) = interactive_text(&vote.option_name) {
+                text.push_str(&format!(
+                    "\n• {option}: {}",
+                    vote.option_vote_count.unwrap_or(0)
+                ));
+            }
+        }
+        return Some(Content::text(text));
+    }
+    if let Some(invite) = base.newsletter_admin_invite_message.as_option() {
+        let name = non_empty(&invite.newsletter_name).unwrap_or_else(|| "a channel".to_owned());
+        let mut text = format!("Channel admin invitation: {name}");
+        if let Some(caption) = interactive_text(&invite.caption) {
+            text.push_str(&format!("\n{caption}"));
+        }
+        return Some(Content::text(text));
+    }
+    if let Some(music) = base.music_message.as_option() {
+        let mut text = "🎵".to_owned();
+        if let Some(uri) = non_empty(&music.song_uri).filter(|uri| uri.starts_with("https://")) {
+            text.push_str(&format!(" {uri}"));
+        }
+        return Some(Content::text(text));
+    }
     if let Some(buttons) = base.buttons_message.as_option() {
         return buttons_content(buttons).or_else(|| unsupported(label::INTERACTIVE));
     }
@@ -309,7 +351,58 @@ pub(super) fn classify(message: &wa::Message) -> Option<Content> {
     if *base == wa::Message::default() {
         return None;
     }
+    log::warn!(
+        "unsupported message type; fields set: {}",
+        set_field_names(&format!("{base:?}")).join(", ")
+    );
     unsupported(label::GENERIC)
+}
+
+/// Names of the top-level fields set in a message's `Debug` text, so an
+/// unknown message type can be identified from the log without its content.
+fn set_field_names(debug: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut token = String::new();
+    let bytes: Vec<char> = debug.chars().collect();
+    let mut index = 0;
+    while index < bytes.len() {
+        let c = bytes[index];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '{' | '(' | '[' => {
+                depth += 1;
+                token.clear();
+            }
+            '}' | ')' | ']' => depth = depth.saturating_sub(1),
+            ':' if depth == 1 && bytes.get(index + 1) == Some(&' ') => {
+                let rest: String = bytes[index + 2..].iter().take(18).collect();
+                if rest.starts_with("Some(") || rest.starts_with("MessageField::Set") {
+                    names.push(token.trim().to_owned());
+                }
+                token.clear();
+            }
+            ',' => token.clear(),
+            _ if depth == 1 => token.push(c),
+            _ => {}
+        }
+        index += 1;
+    }
+    names.retain(|name| !name.is_empty() && name.len() <= 64);
+    names
 }
 
 fn interactive_text(text: &Option<String>) -> Option<String> {
@@ -499,4 +592,74 @@ fn list_content(message: &wa::message::ListMessage) -> Option<Content> {
         sections,
         answered: None,
     })
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use super::*;
+    use whatsapp_rust::prelude::MessageField;
+
+    fn poll() -> wa::message::PollCreationMessage {
+        from_default!(wa::message::PollCreationMessage {
+            name: Some("Synthetic question".into()),
+            options: vec![from_default!(wa::message::poll_creation_message::Option {
+                option_name: Some("Yes".into()),
+            })],
+        })
+    }
+
+    fn text(body: &str) -> wa::Message {
+        from_default!(wa::Message {
+            conversation: Some(body.into()),
+        })
+    }
+
+    #[test]
+    fn newer_poll_versions_are_polls() {
+        let mut v5 = wa::Message::default();
+        v5.poll_creation_message_v5 = MessageField::some(poll());
+        let mut v6 = wa::Message::default();
+        v6.poll_creation_message_v6 = MessageField::some(poll());
+        for message in [v5, v6] {
+            assert!(matches!(classify(&message), Some(Content::Poll { .. })));
+        }
+    }
+
+    #[test]
+    fn channel_question_wrapper_shows_its_text() {
+        let mut message = wa::Message::default();
+        message.question_message =
+            MessageField::some(from_default!(wa::message::FutureProofMessage {
+                message: MessageField::some(text("Synthetic channel question")),
+            }));
+        assert_eq!(
+            classify(&message),
+            Some(Content::text("Synthetic channel question"))
+        );
+    }
+
+    #[test]
+    fn poll_snapshot_lists_votes() {
+        let mut message = wa::Message::default();
+        message.poll_result_snapshot_message =
+            MessageField::some(from_default!(wa::message::PollResultSnapshotMessage {
+                name: Some("Synthetic poll".into()),
+                poll_votes: vec![from_default!(
+                    wa::message::poll_result_snapshot_message::PollVote {
+                        option_name: Some("Yes".into()),
+                        option_vote_count: Some(3),
+                    }
+                )],
+            }));
+        assert_eq!(
+            classify(&message),
+            Some(Content::text("📊 Synthetic poll\n• Yes: 3"))
+        );
+    }
+
+    #[test]
+    fn set_field_names_reads_only_top_level_set_fields() {
+        let debug = r#"Message { conversation: None, image_message: MessageField::Set(ImageMessage { caption: Some("a, b: Some(c)") }), extra: Some(1), other: MessageField::Unset }"#;
+        assert_eq!(set_field_names(debug), ["image_message", "extra"]);
+    }
 }

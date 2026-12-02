@@ -704,6 +704,24 @@ impl NativeApplication {
             .iter()
             .filter_map(|id| self.open_chat.message_snapshots.get(id).cloned())
             .collect::<Vec<_>>();
+        // Channel posts come from the channel itself, which is no contact:
+        // name them after the chat instead of showing its raw ID.
+        let channel_name = self
+            .open_chat
+            .active_chat
+            .as_deref()
+            .filter(|id| crate::model::ChatKind::is_channel_id(id))
+            .and_then(|id| self.chat_snapshots.iter().find(|chat| chat.id == id))
+            .map(|chat| chat.name.clone())
+            .filter(|name| !name.trim().is_empty());
+        let mut messages = messages;
+        if let Some(name) = &channel_name {
+            for message in &mut messages {
+                if crate::model::ChatKind::is_channel_id(&message.sender) {
+                    message.sender_name = Some(name.clone());
+                }
+            }
+        }
         let voice = |message: &crate::model::Message| self.project_voice(message);
         let (mut rows, unread_row) = message_rows(
             messages,

@@ -11,6 +11,8 @@ pub(super) fn definition(message: &wa::Message) -> Option<&wa::message::PollCrea
         .as_option()
         .or(message.poll_creation_message_v2.as_option())
         .or(message.poll_creation_message_v3.as_option())
+        .or(message.poll_creation_message_v5.as_option())
+        .or(message.poll_creation_message_v6.as_option())
 }
 
 fn secret(message: &wa::Message) -> Option<&[u8]> {
