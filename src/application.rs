@@ -25,6 +25,7 @@ mod linking;
 mod list_manager;
 mod lists;
 mod motion;
+mod network;
 mod pins;
 mod presence;
 mod presentation;
@@ -752,6 +753,10 @@ pub enum Input {
     Reconnect,
     /// The computer woke from suspend: the connection may be dead.
     Resumed,
+    /// The network changed; `restored` when it came back after being down.
+    NetworkChanged {
+        restored: bool,
+    },
     /// Resume refresh still showing after its time limit.
     ResumeSettled,
     SelectMessage(u32),
@@ -1770,6 +1775,7 @@ impl SimpleComponent for NativeApplication {
             });
         model.sync_translucent_sidebar();
         resume::watch(sender.clone());
+        network::watch(sender.clone());
         // The whole conversation accepts dropped files, not only the composer.
         // Capture runs before the text view's own drop handling.
         let drop_target = gtk::DropTarget::new(

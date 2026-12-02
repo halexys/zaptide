@@ -1063,6 +1063,21 @@ impl NativeApplication {
                 }
             }
             Input::Resumed => self.resumed(sender),
+            Input::NetworkChanged { restored } => {
+                let sessions = self
+                    .accounts
+                    .values()
+                    .map(|session| (&session.link, &session.backend));
+                for (link, backend) in sessions.chain(std::iter::once((&self.link, &self.backend)))
+                {
+                    if let (true, Some(backend)) = (
+                        super::network::reconnects_on_change(link, restored),
+                        backend,
+                    ) {
+                        backend.send(crate::backend::Command::Reconnect);
+                    }
+                }
+            }
             Input::ResumeSettled => self.resuming = false,
             Input::UnlinkConfirmed => {
                 if !self.legacy_layout {
