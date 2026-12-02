@@ -1074,6 +1074,7 @@ impl NativeApplication {
                         super::network::reconnects_on_change(link, restored),
                         backend,
                     ) {
+                        log::info!("network changed (restored: {restored}); reconnecting");
                         backend.send(crate::backend::Command::Reconnect);
                     }
                 }
