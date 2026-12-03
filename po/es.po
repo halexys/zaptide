@@ -2745,6 +2745,21 @@ msgstr "Aquí aparecen los canales que sigues en el móvil."
 msgid "Copy selected messages"
 msgstr "Copiar los mensajes seleccionados"
 
+msgid "Choose a writable chat before pasting messages"
+msgstr "Elige un chat en el que puedas escribir antes de pegar mensajes"
+
+msgid "These messages were copied from another account"
+msgstr "Estos mensajes se copiaron desde otra cuenta"
+
+msgid "Send 1 Message?"
+msgstr "¿Enviar 1 mensaje?"
+
+msgid "Send {count} Messages?"
+msgstr "¿Enviar {count} mensajes?"
+
+msgid "The copied messages are sent to this chat as they were, in order."
+msgstr "Los mensajes copiados se envían a este chat tal como estaban, en el mismo orden."
+
 #~ msgid "New list"
 #~ msgstr "Nueva línea"
 

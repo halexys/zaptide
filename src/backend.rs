@@ -504,6 +504,8 @@ pub enum Command {
         from_chat: ChatId,
         message: String,
         to_chat: ChatId,
+        /// Pasted from a copy: sent as our own message, not marked forwarded.
+        copy: bool,
     },
     /// Updates our typing state in a chat.
     Composing {

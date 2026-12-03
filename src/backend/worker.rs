@@ -1812,6 +1812,15 @@ fn outgoing_forward(original: &wa::Message, expiration: Option<u32>) -> (wa::Mes
     (message, expiration)
 }
 
+/// A pasted copy is our own message: drop the forwarding marks.
+fn unmark_forwarded(message: &mut wa::Message) {
+    if let Some(mut context) = context_of(message).cloned() {
+        context.is_forwarded = None;
+        context.forwarding_score = None;
+        message.set_context_info(context);
+    }
+}
+
 fn apply_ephemeral_expiration(message: &mut wa::Message, expiration: Option<u32>) -> Option<u32> {
     let expiration = expiration.filter(|expiration| *expiration > 0)?;
     message
@@ -2319,3 +2328,22 @@ fn ensure_message_secret(raw: Vec<u8>, secret: Option<&[u8]>) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+
+    #[test]
+    fn a_pasted_copy_is_not_marked_forwarded() {
+        let original = from_default!(wa::Message {
+            conversation: Some("synthetic copied text".into()),
+        });
+        let (mut message, _) = outgoing_forward(&original, None);
+        assert!(context_of(&message).is_some_and(|context| context.is_forwarded == Some(true)));
+        unmark_forwarded(&mut message);
+        let context = context_of(&message);
+        assert!(context.is_none_or(
+            |context| context.is_forwarded.is_none() && context.forwarding_score.is_none()
+        ));
+    }
+}

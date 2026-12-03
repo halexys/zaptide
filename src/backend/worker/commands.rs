@@ -144,7 +144,8 @@ impl Worker {
                 from_chat,
                 message,
                 to_chat,
-            } => self.forward_message(from_chat, message, to_chat),
+                copy,
+            } => self.forward_message(from_chat, message, to_chat, copy),
             Command::Composing { chat, composing } => {
                 let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(&chat)) else {
                     return;

@@ -1308,6 +1308,10 @@ impl NativeApplication {
             Input::RemoveAttachment(path) => attachments::remove_attachment(self, &path),
             Input::CopyTranscript => self.copy_transcript(),
             Input::CopySelection => self.copy_selection(),
+            Input::PasteCopiedMessages(copied) => self.paste_copied_messages(copied, &sender),
+            Input::SendCopiedMessages { copied, target } => {
+                self.send_copied_messages(copied, target);
+            }
             Input::PickMessage { id, range } => self.pick_message(&id, range),
             Input::CopySelectedText => {
                 let selected_text = self.message_target_selection.take();

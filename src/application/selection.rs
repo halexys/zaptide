@@ -1,5 +1,29 @@
 use super::*;
 
+/// What a copied message selection carries for a paste back into ZapTide.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CopiedMessages {
+    pub account: crate::account::AccountId,
+    pub chat: String,
+    pub messages: Vec<String>,
+}
+
+/// Messages a paste can send again; the backend refuses the rest.
+fn copyable(message: &crate::model::Message) -> bool {
+    use crate::model::Content;
+    !matches!(
+        message.content,
+        Content::Revoked
+            | Content::System { .. }
+            | Content::Unsupported { .. }
+            | Content::Call { .. }
+            | Content::Poll { .. }
+            | Content::Buttons { .. }
+            | Content::List { .. }
+            | Content::Template { .. }
+    )
+}
+
 impl NativeApplication {
     pub(super) fn selected_message_id(&self) -> Option<String> {
         self.message_target.clone()
@@ -88,6 +112,77 @@ impl NativeApplication {
             selection.sort_by_cached_key(|id| order.iter().position(|known| known == id));
         }
         self.rebuild_message_rows(false);
+    }
+
+    /// A copied selection pasted into the open chat: after asking, the
+    /// messages go out again in their order, each as it was (text as text,
+    /// photo as photo) and not marked forwarded.
+    pub(super) fn paste_copied_messages(
+        &mut self,
+        copied: CopiedMessages,
+        sender: &ComponentSender<Self>,
+    ) {
+        let Some(target) = self
+            .open_chat
+            .active_chat
+            .clone()
+            .filter(|_| self.can_attach())
+        else {
+            self.status = gettext("Choose a writable chat before pasting messages");
+            return;
+        };
+        if copied.account != self.active_account {
+            self.status = gettext("These messages were copied from another account");
+            return;
+        }
+        if copied.messages.is_empty() || self.backend.is_none() {
+            return;
+        }
+        let count = copied.messages.len();
+        let alert = adw::AlertDialog::new(
+            Some(&if count == 1 {
+                gettext("Send 1 Message?")
+            } else {
+                gettext("Send {count} Messages?").replace("{count}", &count.to_string())
+            }),
+            Some(&gettext(
+                "The copied messages are sent to this chat as they were, in order.",
+            )),
+        );
+        alert.add_response("cancel", &gettext("Cancel"));
+        alert.add_response("send", &gettext("Send"));
+        alert.set_response_appearance("send", adw::ResponseAppearance::Suggested);
+        alert.set_close_response("cancel");
+        alert.set_default_response(Some("send"));
+        let input = sender.clone();
+        alert.connect_response(None, move |_, response| {
+            if response == "send" {
+                input.input(Input::SendCopiedMessages {
+                    copied: copied.clone(),
+                    target: target.clone(),
+                });
+            }
+        });
+        alert.present(Some(&self.window));
+    }
+
+    pub(super) fn send_copied_messages(&mut self, copied: CopiedMessages, target: String) {
+        let Some(backend) = &self.backend else {
+            return;
+        };
+        if copied.account != self.active_account
+            || self.open_chat.active_chat.as_deref() != Some(target.as_str())
+        {
+            return;
+        }
+        for message in copied.messages {
+            backend.send(crate::backend::Command::Forward {
+                from_chat: copied.chat.clone(),
+                message,
+                to_chat: target.clone(),
+                copy: true,
+            });
+        }
     }
 
     /// Row position of the message `id`, an album counting as its row.
@@ -189,9 +284,21 @@ impl NativeApplication {
             &self.contacts,
         );
         let text = crate::native_transcript::selection_text(&rows);
+        let copied = CopiedMessages {
+            account: self.active_account,
+            chat: self.open_chat.active_chat.clone().unwrap_or_default(),
+            messages: messages
+                .iter()
+                .filter(|message| copyable(message))
+                .map(|message| message.id.clone())
+                .collect(),
+        };
+        let Ok(marker) = serde_json::to_vec(&copied) else {
+            return;
+        };
         let mut providers = vec![gtk::gdk::ContentProvider::for_bytes(
             crate::native_transcript::COPIED_MESSAGES_MIME,
-            &gtk::glib::Bytes::from_static(b"1"),
+            &gtk::glib::Bytes::from_owned(marker),
         )];
         if !files.is_empty() {
             providers.push(gtk::gdk::ContentProvider::for_value(
@@ -255,6 +362,7 @@ impl NativeApplication {
                         from_chat,
                         message,
                         to_chat,
+                        copy: false,
                     });
                 }
             }
@@ -333,5 +441,24 @@ impl NativeApplication {
                 choices,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::CopiedMessages;
+
+    #[test]
+    fn copied_messages_round_trip_through_the_clipboard_marker() {
+        let copied = CopiedMessages {
+            account: crate::account::AccountId(2),
+            chat: "1@s.whatsapp.net".into(),
+            messages: vec!["A".into(), "B".into()],
+        };
+        let bytes = serde_json::to_vec(&copied).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<CopiedMessages>(&bytes).unwrap(),
+            copied
+        );
     }
 }

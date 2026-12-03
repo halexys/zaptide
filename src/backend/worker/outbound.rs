@@ -1613,6 +1613,7 @@ impl Worker {
         from_chat: ChatId,
         message_id: String,
         to_chat: ChatId,
+        copy: bool,
     ) {
         let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(&to_chat)) else {
             self.emit(Event::Error("Not connected to WhatsApp".to_owned()));
@@ -1652,8 +1653,11 @@ impl Worker {
         };
         // whatsapp-rust owns the forwarding rules: unwrap transient wrappers,
         // strip quote chains and secrets, and retain reusable media metadata.
-        let (message, expiration) =
+        let (mut message, expiration) =
             outgoing_forward(&original, self.ephemeral_expiration(&to_chat));
+        if copy {
+            unmark_forwarded(&mut message);
+        }
         let id = client.generate_message_id().into_string();
         let session_generation = self.session_generation;
         let session_generation_shared = self.session_generation_shared.clone();
@@ -1664,7 +1668,7 @@ impl Worker {
                 .clone()
                 .filter(|bytes| crate::native_media::is_inline_thumbnail(bytes))
         });
-        let row = forwarded_row(
+        let mut row = forwarded_row(
             source,
             to_chat.clone(),
             self.me(),
@@ -1673,6 +1677,7 @@ impl Worker {
             mentions,
             thumbnail,
         );
+        row.forwarded = !copy;
         self.store_message_with_expiry(row, Some(message.encode_to_vec()), None, expiration);
         self.forward_tails.retain(|_, send| !send.is_finished());
         let previous = self.forward_tails.remove(&to_chat);

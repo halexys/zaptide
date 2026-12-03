@@ -813,6 +813,13 @@ pub enum Input {
     CopySelectedText,
     /// Copy every picked message, files included.
     CopySelection,
+    /// A copied message selection was pasted into the composer.
+    PasteCopiedMessages(selection::CopiedMessages),
+    /// The paste was confirmed: send the copied messages to `target`.
+    SendCopiedMessages {
+        copied: selection::CopiedMessages,
+        target: String,
+    },
     /// Ctrl+click picks or drops one message; Shift+click picks a range.
     PickMessage {
         id: String,
@@ -1849,14 +1856,34 @@ impl SimpleComponent for NativeApplication {
             .connect_paste_clipboard(move |view| {
                 let clipboard = view.clipboard();
                 let formats = clipboard.formats();
-                // Messages copied here carry their text too: let the text
-                // paste as usual and attach the files beside it.
-                let copied_messages =
-                    formats.contain_mime_type(crate::native_transcript::COPIED_MESSAGES_MIME);
+                // Messages copied here paste as the messages themselves.
+                if formats.contain_mime_type(crate::native_transcript::COPIED_MESSAGES_MIME) {
+                    view.stop_signal_emission_by_name("paste-clipboard");
+                    let input = paste_sender.clone();
+                    gtk::glib::spawn_future_local(async move {
+                        let Ok((stream, _)) = clipboard
+                            .read_future(
+                                &[crate::native_transcript::COPIED_MESSAGES_MIME],
+                                gtk::glib::Priority::DEFAULT,
+                            )
+                            .await
+                        else {
+                            return;
+                        };
+                        let Ok(bytes) = stream
+                            .read_bytes_future(1 << 20, gtk::glib::Priority::DEFAULT)
+                            .await
+                        else {
+                            return;
+                        };
+                        if let Ok(copied) = serde_json::from_slice(&bytes) {
+                            input.input(Input::PasteCopiedMessages(copied));
+                        }
+                    });
+                    return;
+                }
                 if formats.contains_type(gtk::gdk::FileList::static_type()) {
-                    if !copied_messages || !formats.contains_type(String::static_type()) {
-                        view.stop_signal_emission_by_name("paste-clipboard");
-                    }
+                    view.stop_signal_emission_by_name("paste-clipboard");
                     let input = paste_sender.clone();
                     gtk::glib::spawn_future_local(async move {
                         let Ok(value) = clipboard
