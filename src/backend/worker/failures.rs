@@ -10,9 +10,17 @@ fn http_status(error: &anyhow::Error) -> Option<u16> {
 }
 
 /// Whether a failed download is worth asking the phone to re-upload: the
-/// CDN no longer serves the file at that path.
+/// CDN no longer serves the file at that path, or serves bytes that fail
+/// the media key's checks (a stale file at a reused path, common with
+/// forwarded stickers). A local I/O error is not the server's fault.
 pub(super) fn needs_reupload(error: &anyhow::Error) -> bool {
+    use whatsapp_rust::wacore::download::MediaDecryptionError;
     matches!(http_status(error), Some(403 | 404 | 410))
+        || error.chain().any(|cause| {
+            cause
+                .downcast_ref::<MediaDecryptionError>()
+                .is_some_and(|error| !matches!(error, MediaDecryptionError::Io(_)))
+        })
 }
 
 /// The failure the bubble shows for a download that will not be retried.
@@ -82,6 +90,17 @@ mod tests {
         for status in [401, 429, 500, 503] {
             assert!(!needs_reupload(&refused(status)), "{status}");
         }
+    }
+
+    #[test]
+    fn media_that_fails_its_checks_asks_for_a_reupload() {
+        use whatsapp_rust::wacore::download::MediaDecryptionError;
+        let invalid = anyhow::Error::new(MediaDecryptionError::InvalidMac).context("download");
+        assert!(needs_reupload(&invalid));
+        let local = anyhow::Error::new(MediaDecryptionError::Io(std::io::Error::other(
+            "synthetic disk error",
+        )));
+        assert!(!needs_reupload(&local));
     }
 
     #[test]
