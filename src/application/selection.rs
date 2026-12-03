@@ -300,13 +300,16 @@ impl NativeApplication {
             crate::native_transcript::COPIED_MESSAGES_MIME,
             &gtk::glib::Bytes::from_owned(marker),
         )];
+        // Text before files: a file list also offers text/plain (its paths),
+        // and the first provider of a format wins, so clipboard managers and
+        // text fields would otherwise get paths instead of the messages.
+        if let Some(text) = text {
+            providers.push(gtk::gdk::ContentProvider::for_value(&text.to_value()));
+        }
         if !files.is_empty() {
             providers.push(gtk::gdk::ContentProvider::for_value(
                 &gtk::gdk::FileList::from_array(&files).to_value(),
             ));
-        }
-        if let Some(text) = text {
-            providers.push(gtk::gdk::ContentProvider::for_value(&text.to_value()));
         }
         if providers.len() == 1 {
             return;
