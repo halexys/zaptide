@@ -2742,6 +2742,9 @@ msgstr "Ningún canal coincide con esta búsqueda o filtro."
 msgid "Channels you follow on your phone appear here."
 msgstr "Aquí aparecen los canales que sigues en el móvil."
 
+msgid "Copy selected messages"
+msgstr "Copiar los mensajes seleccionados"
+
 #~ msgid "New list"
 #~ msgstr "Nueva línea"
 

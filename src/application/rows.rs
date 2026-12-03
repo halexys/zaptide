@@ -570,6 +570,25 @@ impl RelmListItem for MessageRow {
             }
         });
         bubble.add_controller(context_click);
+        // Ctrl+click and Shift+click pick messages as in a file manager. The
+        // list's own single-click activation ignores modified clicks.
+        let pick_click = gtk::GestureClick::new();
+        pick_click.set_button(gtk::gdk::BUTTON_PRIMARY);
+        pick_click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let pick_target = menu_target.clone();
+        pick_click.connect_pressed(move |gesture, _, _, _| {
+            let state = gesture.current_event_state();
+            let toggle = state.contains(gtk::gdk::ModifierType::CONTROL_MASK);
+            let range = state.contains(gtk::gdk::ModifierType::SHIFT_MASK);
+            if !toggle && !range {
+                return;
+            }
+            if let Some((id, sender)) = pick_target.borrow().clone() {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                sender(Input::PickMessage { id, range });
+            }
+        });
+        root.add_controller(pick_click);
         let hover: reaction_drawer::HoverSlot = std::rc::Rc::default();
         let hover_motion = gtk::EventControllerMotion::new();
         hover_motion.connect_enter({

@@ -197,6 +197,7 @@ impl NativeApplication {
                 vec![
                     (gettext("Open message menu"), "Menu <Shift>F10"),
                     (gettext("Copy selected text"), "<Control>c"),
+                    (gettext("Copy selected messages"), "<Control>c"),
                 ],
             ),
             (
@@ -1306,6 +1307,8 @@ impl NativeApplication {
             Input::ClearAttachments => attachments::clear_attachments(self),
             Input::RemoveAttachment(path) => attachments::remove_attachment(self, &path),
             Input::CopyTranscript => self.copy_transcript(),
+            Input::CopySelection => self.copy_selection(),
+            Input::PickMessage { id, range } => self.pick_message(&id, range),
             Input::CopySelectedText => {
                 let selected_text = self.message_target_selection.take();
                 if let Some(text) = self

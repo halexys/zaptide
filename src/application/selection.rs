@@ -90,6 +90,128 @@ impl NativeApplication {
         self.rebuild_message_rows(false);
     }
 
+    /// Row position of the message `id`, an album counting as its row.
+    fn message_row_position(&self, id: &str) -> Option<u32> {
+        (0..self.messages.len()).find(|&position| {
+            self.messages.get(position).is_some_and(|item| {
+                let row = item.borrow();
+                row.id == id || row.album.iter().any(|message| message.id == id)
+            })
+        })
+    }
+
+    /// Ids a row stands for: its album's photos, or its own message.
+    fn row_message_ids(&self, position: u32) -> Vec<String> {
+        let Some(item) = self.messages.get(position) else {
+            return Vec::new();
+        };
+        let row = item.borrow();
+        if row.album.is_empty() {
+            vec![row.id.clone()]
+        } else {
+            row.album.iter().map(|message| message.id.clone()).collect()
+        }
+    }
+
+    /// Ctrl+click toggles one message, Shift+click adds the run from the
+    /// last picked one; either starts picking when nothing is picked yet.
+    /// Lines about the chat itself are never picked.
+    pub(super) fn pick_message(&mut self, id: &str, range: bool) {
+        let Some(position) = self.message_row_position(id) else {
+            return;
+        };
+        if self.message_selection.is_none() {
+            self.message_selection = Some(Vec::new());
+            self.selection_anchor = self.selected_message_id().filter(|_| range);
+        }
+        let anchor = self
+            .selection_anchor
+            .as_deref()
+            .and_then(|anchor| self.message_row_position(anchor));
+        match anchor.filter(|_| range) {
+            Some(anchor) => {
+                let ids: Vec<String> = (anchor.min(position)..=anchor.max(position))
+                    .flat_map(|row| self.row_message_ids(row))
+                    .filter(|id| {
+                        self.open_chat
+                            .message_snapshots
+                            .get(id)
+                            .is_some_and(|message| {
+                                !matches!(message.content, crate::model::Content::System { .. })
+                            })
+                    })
+                    .collect();
+                if let Some(selection) = self.message_selection.as_mut() {
+                    for id in ids {
+                        if !selection.contains(&id) {
+                            selection.push(id);
+                        }
+                    }
+                    let order = &self.open_chat.message_ids;
+                    selection.sort_by_cached_key(|id| order.iter().position(|known| known == id));
+                }
+                self.rebuild_message_rows(false);
+            }
+            None => self.toggle_message_selection(position),
+        }
+        self.selection_anchor = Some(id.to_owned());
+    }
+
+    /// Copies the picked messages: their text with a sharing header each and
+    /// their downloaded files, so a paste into a chat attaches the files and
+    /// keeps the text, and other apps take whichever part they understand.
+    /// A lone photo also copies as a picture.
+    pub(super) fn copy_selection(&mut self) {
+        let Some(selection) = self.message_selection.clone().filter(|ids| !ids.is_empty()) else {
+            return;
+        };
+        let messages: Vec<_> = selection
+            .iter()
+            .filter_map(|id| self.open_chat.message_snapshots.get(id))
+            .collect();
+        let clipboard = self.window.clipboard();
+        if let [message] = messages.as_slice()
+            && let Some(path) = copy_image_path(message)
+        {
+            crate::native_media_widgets::copy_image(path.to_path_buf(), &clipboard);
+            self.toast(&gettext("Copied"));
+            return;
+        }
+        let files: Vec<gtk::gio::File> = messages
+            .iter()
+            .filter_map(|message| message.content.media()?.path.clone())
+            .filter(|path| path.is_file())
+            .map(gtk::gio::File::for_path)
+            .collect();
+        let rows = conversation::transcript_rows(
+            &selection,
+            &self.open_chat.message_snapshots,
+            &self.contacts,
+        );
+        let text = crate::native_transcript::selection_text(&rows);
+        let mut providers = vec![gtk::gdk::ContentProvider::for_bytes(
+            crate::native_transcript::COPIED_MESSAGES_MIME,
+            &gtk::glib::Bytes::from_static(b"1"),
+        )];
+        if !files.is_empty() {
+            providers.push(gtk::gdk::ContentProvider::for_value(
+                &gtk::gdk::FileList::from_array(&files).to_value(),
+            ));
+        }
+        if let Some(text) = text {
+            providers.push(gtk::gdk::ContentProvider::for_value(&text.to_value()));
+        }
+        if providers.len() == 1 {
+            return;
+        }
+        if clipboard
+            .set_content(Some(&gtk::gdk::ContentProvider::new_union(&providers)))
+            .is_ok()
+        {
+            self.toast(&gettext("Copied"));
+        }
+    }
+
     pub(super) fn forward_selected(&mut self, destinations: Vec<String>) {
         let Some(source) = self.open_chat.active_chat.clone() else {
             return;

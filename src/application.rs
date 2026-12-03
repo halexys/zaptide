@@ -613,6 +613,8 @@ pub struct NativeApplication {
     /// Messages picked for a batch forward, oldest first; `None` outside
     /// selection mode.
     message_selection: Option<Vec<String>>,
+    /// Where a Shift+click range starts: the last message picked by click.
+    selection_anchor: Option<String>,
     message_menu: gtk::PopoverMenu,
     poll_choice: usize,
     sticker_packs: Vec<crate::model::StickerPack>,
@@ -809,6 +811,13 @@ pub enum Input {
         emoji: String,
     },
     CopySelectedText,
+    /// Copy every picked message, files included.
+    CopySelection,
+    /// Ctrl+click picks or drops one message; Shift+click picks a range.
+    PickMessage {
+        id: String,
+        range: bool,
+    },
     CopySelectedImage,
     CloseMediaViewer,
     ShowForward,
@@ -1177,7 +1186,19 @@ impl SimpleComponent for NativeApplication {
                                                  set_label: &selection_title(model.selected_rows()),
                                              },
                                              #[wrap(Some)]
-                                             set_end_widget = &gtk::Button {
+                                             set_end_widget = &gtk::Box {
+                                             set_spacing: 6,
+                                             append = &gtk::Button {
+                                                 set_icon_name: "edit-copy-symbolic",
+                                                 add_css_class: "circular",
+                                                 set_valign: gtk::Align::Center,
+                                                 set_tooltip_text: Some(&gettext("Copy selected messages")),
+                                                 update_property: &[gtk::accessible::Property::Label(&gettext("Copy selected messages"))],
+                                                 #[watch]
+                                                 set_sensitive: model.message_selection.as_ref().is_some_and(|selection| !selection.is_empty()),
+                                                 connect_clicked => Input::CopySelection,
+                                             },
+                                             append = &gtk::Button {
                                                  add_css_class: "suggested-action",
                                                  set_tooltip_text: Some(&gettext("Forward selected messages")),
                                                  #[wrap(Some)]
@@ -1188,6 +1209,7 @@ impl SimpleComponent for NativeApplication {
                                                  #[watch]
                                                  set_sensitive: model.message_selection.as_ref().is_some_and(|selection| !selection.is_empty()),
                                                  connect_clicked => Input::ShowForward,
+                                             },
                                              },
                                          },
                                     },
@@ -1647,6 +1669,7 @@ impl SimpleComponent for NativeApplication {
             unread_marker: None,
             recent_messages_pending: false,
             message_selection: None,
+            selection_anchor: None,
             message_menu: gtk::PopoverMenu::from_model(None::<&gtk::gio::MenuModel>),
             poll_choice: 0,
             sticker_packs: Vec::new(),
@@ -1728,9 +1751,15 @@ impl SimpleComponent for NativeApplication {
         install_chat_row_actions(&root, &sender);
         let selection_keys = gtk::EventControllerKey::new();
         let selection_sender = sender.clone();
-        selection_keys.connect_key_pressed(move |_, key, _, _| {
+        selection_keys.connect_key_pressed(move |_, key, _, modifiers| {
             if key == gtk::gdk::Key::Escape {
                 selection_sender.input(Input::EscapePressed);
+            } else if matches!(key, gtk::gdk::Key::c | gtk::gdk::Key::C)
+                && modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK)
+            {
+                // Copies only while messages are picked; text selected in a
+                // bubble otherwise copies as usual.
+                selection_sender.input(Input::CopySelection);
             }
             gtk::glib::Propagation::Proceed
         });
@@ -1820,8 +1849,14 @@ impl SimpleComponent for NativeApplication {
             .connect_paste_clipboard(move |view| {
                 let clipboard = view.clipboard();
                 let formats = clipboard.formats();
+                // Messages copied here carry their text too: let the text
+                // paste as usual and attach the files beside it.
+                let copied_messages =
+                    formats.contain_mime_type(crate::native_transcript::COPIED_MESSAGES_MIME);
                 if formats.contains_type(gtk::gdk::FileList::static_type()) {
-                    view.stop_signal_emission_by_name("paste-clipboard");
+                    if !copied_messages || !formats.contains_type(String::static_type()) {
+                        view.stop_signal_emission_by_name("paste-clipboard");
+                    }
                     let input = paste_sender.clone();
                     gtk::glib::spawn_future_local(async move {
                         let Ok(value) = clipboard

@@ -8,6 +8,21 @@ pub struct TranscriptRow {
     pub text: String,
 }
 
+/// Marks clipboard content copied from a message selection, so a paste
+/// into the composer attaches its files and still inserts its text.
+pub const COPIED_MESSAGES_MIME: &str = "application/x-zaptide-messages";
+
+/// Text of a message selection: like [`copied_text`], but rows with no
+/// text of their own (a bare photo or sticker) are left out.
+pub fn selection_text(rows: &[TranscriptRow]) -> Option<String> {
+    let rows: Vec<_> = rows
+        .iter()
+        .filter(|row| !row.text.trim().is_empty())
+        .cloned()
+        .collect();
+    copied_text(&rows)
+}
+
 /// One message copies as plain text; several keep a sharing header each.
 /// Emoji remain original Unicode text, never placeholders.
 pub fn copied_text(rows: &[TranscriptRow]) -> Option<String> {
@@ -40,6 +55,20 @@ mod tests {
             copied_text(&[row("[09:00, 1/2/2026] Ada: ", "hello 🎉")]).as_deref(),
             Some("hello 🎉")
         );
+    }
+
+    #[test]
+    fn selection_text_skips_rows_without_text() {
+        assert_eq!(
+            selection_text(&[
+                row("[09:00, 1/2/2026] Ada: ", "first"),
+                row("[09:01, 1/2/2026] Ada: ", ""),
+                row("[09:02, 1/2/2026] You: ", "second"),
+            ])
+            .as_deref(),
+            Some("[09:00, 1/2/2026] Ada: first\n[09:02, 1/2/2026] You: second")
+        );
+        assert_eq!(selection_text(&[row("[09:00, 1/2/2026] Ada: ", " ")]), None);
     }
 
     #[test]
