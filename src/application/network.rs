@@ -22,16 +22,19 @@ const SETTLE: Duration = Duration::from_secs(2);
 
 pub(super) fn watch(sender: ComponentSender<NativeApplication>) {
     let monitor = gio::NetworkMonitor::default();
-    let online = Rc::new(Cell::new(is_online(&monitor)));
+    // Inside Flatpak the network portal often answers "offline" until its
+    // first report arrives, so an offline start is unknown rather than a
+    // real outage: coming online from it only retries dropped accounts.
+    let online = Rc::new(Cell::new(is_online(&monitor).then_some(true)));
     let restored = Rc::new(Cell::new(false));
     let pending: Rc<RefCell<Option<gtk::glib::SourceId>>> = Rc::new(RefCell::new(None));
     monitor.connect_network_changed(move |monitor, _| {
         let now = is_online(monitor);
-        let was = online.replace(now);
+        let was = online.replace(Some(now));
         if !now {
             return;
         }
-        if !was {
+        if was == Some(false) {
             restored.set(true);
         }
         if let Some(source) = pending.borrow_mut().take() {
