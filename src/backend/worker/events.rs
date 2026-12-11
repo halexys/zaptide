@@ -76,6 +76,7 @@ impl Worker {
                 }
                 self.set_status(LinkStatus::Connected);
                 self.fetch_subscribed_newsletters();
+                self.fetch_group_names();
                 self.refresh_legacy_preferences();
                 self.retry_avatars();
                 self.pump_read_sync();
