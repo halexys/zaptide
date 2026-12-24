@@ -358,3 +358,39 @@ mod tests {
         assert_eq!(duration(75), "1:15");
     }
 }
+
+/// Hides runs of five or more digits (phone numbers, ids) so errors can be
+/// logged without identifying anyone.
+pub fn redact_digits(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut String| {
+        if run.len() >= 5 {
+            out.push('#');
+        } else {
+            out.push_str(run);
+        }
+        run.clear();
+    };
+    for c in text.chars() {
+        if c.is_ascii_digit() {
+            run.push(c);
+        } else {
+            flush(&mut run, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+#[cfg(test)]
+mod redact_tests {
+    #[test]
+    fn long_digit_runs_are_hidden() {
+        assert_eq!(
+            super::redact_digits("bad 5355442708@s.whatsapp.net code=400"),
+            "bad #@s.whatsapp.net code=400"
+        );
+    }
+}

@@ -536,7 +536,10 @@ pub(super) fn handle_backend_ready(
                     app.removing = None;
                 }
                 app.loading_older = false;
-                log::warn!("native backend operation failed");
+                log::warn!(
+                    "native backend operation failed: {}",
+                    crate::util::redact_digits(&error)
+                );
                 let feedback = sanitized_error_feedback(&error);
                 app.status = feedback.clone();
                 app.toast(&feedback);

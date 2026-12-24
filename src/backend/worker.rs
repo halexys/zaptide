@@ -1936,6 +1936,13 @@ async fn send_outgoing_with_kind(
         return false;
     }
     let success = result.is_ok();
+    if let Err(error) = &result {
+        log::warn!(
+            "send to a {} failed: {}",
+            if jid.is_group() { "group" } else { "chat" },
+            crate::util::redact_digits(error)
+        );
+    }
     let error = result.err().map(|_| sanitized_send_error().to_owned());
     let completion = if contact {
         Completion {
