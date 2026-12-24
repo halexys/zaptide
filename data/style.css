@@ -1,6 +1,7 @@
 .zaptide-transcript, .zaptide-transcript textview, .zaptide-transcript text { background: none; }
 .zaptide-message-row { padding: 2px 6px; }
 .zaptide-chat-list > row { padding: 0; }
+.zaptide-updates-list > row.zaptide-channel-row { padding: 0; }
 .zaptide-emoji-grid { background: none; }
 .zaptide-photo { border-radius: 10px; }
 .zaptide-photo-button { padding: 0; border-radius: 10px; }
@@ -12,6 +13,7 @@
 .zaptide-viewer { background-color: #0e0e10; color: white; }
 .zaptide-viewer headerbar { min-height: 56px; background-color: #161618; color: white; box-shadow: inset 0 -1px rgba(255, 255, 255, 0.08); }
 .zaptide-viewer button.flat { color: white; }
+.zaptide-viewer button.zaptide-status-like.liked { color: #e53935; }
 .zaptide-viewer button.flat:hover { background-color: rgba(255, 255, 255, 0.12); }
 .zaptide-viewer-pill { padding: 3px 12px; border-radius: 9999px; background-color: rgba(255, 255, 255, 0.08); }
 .zaptide-viewer-zoom { padding: 0 2px; border-radius: 9999px; background-color: rgba(255, 255, 255, 0.08); }
@@ -28,7 +30,36 @@
 .zaptide-emoji-grid > child { padding: 0; border-radius: 8px; }
 .zaptide-emoji-cell { font-size: 1.55em; min-width: 38px; min-height: 38px; }
 .zaptide-chat-item { padding: 8px 14px; border-radius: inherit; }
-.zaptide-list-chip { padding: 2px 8px; border-radius: 4px; font-size: 0.8em; font-weight: bold; color: var(--accent-color); background-color: alpha(var(--accent-color), 0.15); }
+.zaptide-chat-item.zaptide-archived-entry { min-height: 24px; }
+row:focus > .zaptide-archived-entry { outline: 2px solid currentColor; outline-offset: -2px; }
+.zaptide-list-color-0 { --zaptide-list-color: #0a7cff; --zaptide-list-text: #78b7ff; }
+.zaptide-list-color-1 { --zaptide-list-color: #ff5c2b; --zaptide-list-text: #ffa58a; }
+.zaptide-list-color-2 { --zaptide-list-color: #b65cdb; --zaptide-list-text: #d7a5eb; }
+.zaptide-list-color-3 { --zaptide-list-color: #ffbc38; --zaptide-list-text: color-mix(in srgb, #ffbc38 55%, white); }
+.zaptide-list-color-4 { --zaptide-list-color: #d0c4ff; --zaptide-list-text: color-mix(in srgb, #d0c4ff 55%, white); }
+.zaptide-list-color-5 { --zaptide-list-color: #c3d35a; --zaptide-list-text: color-mix(in srgb, #c3d35a 55%, white); }
+.zaptide-list-color-6 { --zaptide-list-color: #ffb3c7; --zaptide-list-text: color-mix(in srgb, #ffb3c7 55%, white); }
+.zaptide-list-color-7 { --zaptide-list-color: #7fe0c0; --zaptide-list-text: color-mix(in srgb, #7fe0c0 55%, white); }
+.zaptide-list-neutral { --zaptide-list-color: var(--window-fg-color); --zaptide-list-text: var(--window-fg-color); }
+.zaptide-list-dot { color: var(--zaptide-list-color); }
+.zaptide-list-filter-pill:focus-visible { outline: 2px solid var(--window-fg-color); outline-offset: -2px; }
+.zaptide-list-color-picker { padding: 8px 12px; }
+checkbutton.zaptide-list-swatch { padding: 5px; border-radius: 9999px; }
+checkbutton.zaptide-list-swatch:focus-visible { outline: 2px solid @accent_color; outline-offset: 0; }
+checkbutton.zaptide-list-swatch check, checkbutton.zaptide-list-swatch check:hover, checkbutton.zaptide-list-swatch check:active, checkbutton.zaptide-list-swatch check:checked, checkbutton.zaptide-list-swatch check:disabled, checkbutton.zaptide-list-swatch radio, checkbutton.zaptide-list-swatch radio:hover, checkbutton.zaptide-list-swatch radio:active, checkbutton.zaptide-list-swatch radio:checked, checkbutton.zaptide-list-swatch radio:disabled { min-width: 24px; min-height: 24px; margin: 0; padding: 0; border: none; border-radius: 9999px; background-image: none; background-color: var(--zaptide-list-color); box-shadow: none; outline: none; -gtk-icon-source: none; color: transparent; }
+checkbutton.zaptide-list-swatch check:checked, checkbutton.zaptide-list-swatch radio:checked { outline: 2px solid @card_fg_color; outline-offset: 2px; }
+.zaptide-list-menu-item { min-width: 200px; min-height: 34px; padding: 0 8px; border-radius: 6px; }
+.zaptide-list-menu-item:hover:not(:disabled), .zaptide-list-menu-new:hover:not(:disabled) { background-color: alpha(currentColor, 0.1); }
+.zaptide-list-menu-item:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
+.zaptide-list-menu-item check { min-width: 22px; min-height: 22px; border-radius: 9999px; background-color: alpha(currentColor, 0.6); }
+.zaptide-list-menu-item check:checked { background-color: @accent_bg_color; color: @accent_fg_color; }
+.zaptide-list-menu-new { min-width: 200px; min-height: 34px; padding: 0 8px; border-radius: 6px; }
+.zaptide-list-chip { padding: 2px 8px; border-radius: 4px; font-size: 0.77em; font-weight: 700; text-transform: uppercase; color: var(--zaptide-list-text); background-color: alpha(var(--zaptide-list-color), 0.22); }
+.zaptide-chat-item:hover .zaptide-list-chip, .zaptide-chat-open .zaptide-list-chip { color: color-mix(in srgb, var(--zaptide-list-text) 50%, white); }
+.zaptide-chat-item.zaptide-chat-open .zaptide-list-chip { color: white; background-color: color-mix(in srgb, var(--zaptide-list-color) 20%, black); }
+.zaptide-list-light .zaptide-chat-item .zaptide-list-chip { color: color-mix(in srgb, var(--zaptide-list-color) 40%, black); }
+.zaptide-list-light .zaptide-chat-open .zaptide-list-chip { color: color-mix(in srgb, var(--zaptide-list-color) 20%, black); background-color: alpha(var(--zaptide-list-color), 0.22); }
+.zaptide-list-high-contrast .zaptide-chat-item .zaptide-list-chip { color: var(--window-fg-color); }
 .zaptide-chat-item.zaptide-chat-open { background-color: color-mix(in srgb, currentColor 22%, transparent); }
 .zaptide-bubble { padding: 8px 11px; border-radius: 13px; }
 .zaptide-bubble.incoming { background-color: var(--zaptide-bubble-in); color: var(--zaptide-bubble-in-text); }
@@ -73,6 +104,10 @@ button.zaptide-jump-button { min-width: 42px; min-height: 42px; padding: 0; }
 .zaptide-delivery.read { opacity: 1; color: #53bdeb; }
 .zaptide-delivery-failed { color: var(--error-color); }
 .zaptide-sticker { border-radius: 12px; padding: 4px; }
+/* Floating sound toggle on stickers with audio: small OSD button at the
+   overlay's top-right. Icons come from Adwaita, no custom artwork. */
+.zaptide-sticker-sound { min-width: 28px; min-height: 28px; padding: 0; }
+.zaptide-sticker-sound image { -gtk-icon-size: 16px; }
 .zaptide-audio-seek trough, .zaptide-audio-seek highlight, .zaptide-audio-seek slider { background: none; border-color: transparent; box-shadow: none; outline-color: transparent; }
 .zaptide-audio-seek:focus-visible trough { outline: 2px solid color-mix(in srgb, var(--accent-color) 50%, transparent); outline-offset: 2px; }
 .zaptide-audio-speed.compact { font-size: 0.85em; }
@@ -196,3 +231,29 @@ button.call-primary { color: #ffffff; background-color: color-mix(in srgb, var(-
 .zaptide-call-window .call-pip-off label { font-size: 12px; color: rgba(255, 255, 255, 0.85); }
 row.zaptide-call-missed .title { color: var(--error-color); }
 image.zaptide-call-missed-icon { color: var(--error-color); -gtk-icon-palette: error var(--error-color); }
+.zaptide-message-row .zaptide-quick-reply {
+  opacity: 0;
+}
+
+.zaptide-message-row:hover .zaptide-quick-reply,
+.zaptide-message-row .zaptide-quick-reply:focus-visible,
+.zaptide-message-row .zaptide-quick-reply.swiping {
+  opacity: 1;
+}
+/* Status list and viewer chrome, following the dark media viewer. The list
+   rings are drawn in Rust, one arc per update. */
+.zaptide-status-new { border: 2px dashed color-mix(in srgb, currentColor 35%, transparent); border-radius: 9999px; color: color-mix(in srgb, currentColor 70%, transparent); }
+.zaptide-status-segment { min-width: 0; }
+.zaptide-status-segment trough { min-width: 0; min-height: 3px; border-radius: 9999px; background-color: rgba(255, 255, 255, 0.3); }
+.zaptide-status-segment highlight { min-width: 0; border-radius: 9999px; background-color: #ffffff; }
+.zaptide-status-chip { padding: 2px 10px; border-radius: 9999px; color: white; background-color: color-mix(in srgb, black 55%, transparent); }
+.zaptide-status-text label { color: white; padding: 24px 40px; }
+.zaptide-compose-text { margin: 0 12px; border-radius: 12px; }
+.zaptide-compose-text textview, .zaptide-compose-text textview text { background: transparent; color: white; caret-color: white; font-size: 28px; font-weight: 700; }
+.zaptide-compose-hint { color: rgba(255, 255, 255, 0.6); font-size: 28px; font-weight: 700; }
+.zaptide-compose-counter { color: rgba(255, 255, 255, 0.85); font-size: small; }
+.zaptide-swatch { min-width: 28px; min-height: 28px; padding: 0; }
+.zaptide-swatch:checked { box-shadow: 0 0 0 2px @window_bg_color, 0 0 0 4px @accent_bg_color; }
+.zaptide-editor-canvas { background-color: black; border-radius: 8px; }
+.zaptide-sticker { text-shadow: 0 1px 3px rgba(0, 0, 0, 0.6); }
+.zaptide-item-selected { outline: 2px dashed white; outline-offset: 3px; }

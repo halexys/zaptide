@@ -15,6 +15,54 @@ fn sticker_hash_golden_leading_zero_and_fallback() {
 use crate::backend::{Completion, Done};
 
 #[test]
+fn synthetic_history_transfer_states_capture_current_projection() {
+    use wa::conversation::EndOfHistoryTransferType as End;
+
+    let cases = [
+        (None, None),
+        (
+            Some(End::COMPLETE_BUT_MORE_MESSAGES_REMAIN_ON_PRIMARY),
+            Some(true),
+        ),
+        (
+            Some(End::COMPLETE_ON_DEMAND_SYNC_BUT_MORE_MSG_REMAIN_ON_PRIMARY),
+            Some(true),
+        ),
+        (
+            Some(End::COMPLETE_AND_NO_MORE_MESSAGE_REMAIN_ON_PRIMARY),
+            Some(false),
+        ),
+        (
+            Some(End::COMPLETE_ON_DEMAND_SYNC_WITH_MORE_MSG_ON_PRIMARY_BUT_NO_ACCESS),
+            Some(false),
+        ),
+    ];
+    for (transfer_type, expected) in cases {
+        let parsed = parse_conversation(from_default!(wa::Conversation {
+            id: "123@s.whatsapp.net".into(),
+            end_of_history_transfer_type: transfer_type,
+        }));
+        assert!(parsed.messages.is_empty());
+        assert_eq!(parsed.more_on_phone, expected);
+    }
+}
+
+#[test]
+fn synthetic_history_missing_message_key_is_not_evidence_of_empty_history() {
+    let parsed = parse_conversation(from_default!(wa::Conversation {
+        id: "123@s.whatsapp.net".into(),
+        messages: vec![from_default!(wa::HistorySyncMsg {
+            message: MessageField::some(from_default!(wa::WebMessageInfo {
+                message: MessageField::some(wa::Message::text("synthetic")),
+            })),
+        })],
+    }));
+
+    assert!(parsed.messages.is_empty());
+    assert_eq!(parsed.more_on_phone, None);
+}
+
+#[test]
 fn startup_reports_persisted_account_identity_without_chats() {
     let (mut worker, events, _, _) = worker();
     worker.identity.me_pn = None;
@@ -34,227 +82,9 @@ fn startup_reports_persisted_account_identity_without_chats() {
     );
 }
 
-#[test]
-fn synthetic_newsletter_without_metadata_displays_numeric_id() {
-    let (mut worker, _events, _inbox, _wa) = worker();
-    let id = "123456@newsletter";
-    worker.ensure_chat(id, None);
-    assert_eq!(worker.archive.chat(id).unwrap().unwrap().name, "123456");
-}
-
-#[test]
-fn synthetic_newsletter_existing_name_survives_incoming_message() {
-    let (mut worker, _events, _inbox, _wa) = worker();
-    let id = "123456@newsletter";
-    worker.archive.ensure_chat(id, "Synthetic Channel").unwrap();
-    worker.ensure_chat(id, None);
-    assert_eq!(
-        worker.archive.chat(id).unwrap().unwrap().name,
-        "Synthetic Channel"
-    );
-}
-
-#[tokio::test]
-async fn synthetic_newsletter_metadata_updates_existing_chat_and_rejects_stale_session() {
-    let (mut worker, events, _, _) = worker();
-    let id = "123456@newsletter";
-    worker.ensure_chat(id, None);
-    worker.session_generation = 2;
-    worker
-        .handle_command(Command::Completed(Completion {
-            generation: 1,
-            done: Done::NewsletterNames {
-                names: vec![(id.into(), "Old channel".into())],
-                requested: None,
-            },
-        }))
-        .await;
-    assert_eq!(worker.archive.chat(id).unwrap().unwrap().name, "123456");
-    worker
-        .handle_command(Command::Completed(Completion {
-            generation: 2,
-            done: Done::NewsletterNames {
-                names: vec![(id.into(), "Synthetic Channel".into())],
-                requested: None,
-            },
-        }))
-        .await;
-    assert_eq!(
-        worker.archive.chat(id).unwrap().unwrap().name,
-        "Synthetic Channel"
-    );
-    assert!(events.try_iter().any(
-        |event| matches!(event, Event::ChatUpdated(chat) if chat.name == "Synthetic Channel")
-    ));
-    worker.ensure_chat(id, None);
-    assert_eq!(
-        worker.archive.chat(id).unwrap().unwrap().name,
-        "Synthetic Channel"
-    );
-}
-
-#[tokio::test]
-async fn synthetic_group_names_rename_known_groups_only() {
-    let (mut worker, events, _, _) = worker();
-    let known = "120363000000000001@g.us";
-    let unknown = "120363000000000002@g.us";
-    worker.archive.ensure_chat(known, "Group").unwrap();
-    worker.session_generation = 2;
-    worker
-        .handle_command(Command::Completed(Completion {
-            generation: 1,
-            done: Done::GroupNames {
-                names: vec![(known.into(), "Stale Group".into())],
-            },
-        }))
-        .await;
-    assert_eq!(worker.archive.chat(known).unwrap().unwrap().name, "Group");
-    worker
-        .handle_command(Command::Completed(Completion {
-            generation: 2,
-            done: Done::GroupNames {
-                names: vec![
-                    (known.into(), "Synthetic Group".into()),
-                    (unknown.into(), "Not Archived".into()),
-                ],
-            },
-        }))
-        .await;
-    assert_eq!(
-        worker.archive.chat(known).unwrap().unwrap().name,
-        "Synthetic Group"
-    );
-    assert!(worker.archive.chat(unknown).unwrap().is_none());
-    assert!(
-        events.try_iter().any(
-            |event| matches!(event, Event::ChatUpdated(chat) if chat.name == "Synthetic Group")
-        )
-    );
-}
-
-#[test]
-fn synthetic_group_names_arriving_before_history_are_retained() {
-    let (mut worker, _, _, _) = worker();
-    let id = "120363000000000001@g.us";
-    worker.apply_group_names(vec![(id.into(), "Synthetic Group".into())]);
-    assert!(worker.archive.chat(id).unwrap().is_none());
-    let history = ParsedHistory {
-        chats: vec![parse_conversation(from_default!(wa::Conversation {
-            id: id.into()
-        }))],
-        push_names: vec![],
-        lids: vec![],
-        stickers: vec![],
-    };
-    assert!(worker.apply_history(history, true).1);
-    assert_eq!(
-        worker.archive.chat(id).unwrap().unwrap().name,
-        "Synthetic Group"
-    );
-}
-
-#[test]
-fn synthetic_group_history_without_subject_preserves_existing_name() {
-    let (mut worker, _, _, _) = worker();
-    let id = "120363000000000001@g.us";
-    worker.archive.ensure_chat(id, "Synthetic Group").unwrap();
-    let history = ParsedHistory {
-        chats: vec![parse_conversation(from_default!(wa::Conversation {
-            id: id.into()
-        }))],
-        push_names: vec![],
-        lids: vec![],
-        stickers: vec![],
-    };
-    assert!(worker.apply_history(history, true).1);
-    assert_eq!(
-        worker.archive.chat(id).unwrap().unwrap().name,
-        "Synthetic Group"
-    );
-}
-
-#[test]
-fn synthetic_newsletter_history_does_not_replace_metadata_with_fallback() {
-    let (mut worker, _, _, _) = worker();
-    let id = "123456@newsletter";
-    worker.archive.ensure_chat(id, "Synthetic Channel").unwrap();
-    let conversation = from_default!(wa::Conversation { id: id.into() });
-    let history = ParsedHistory {
-        chats: vec![parse_conversation(conversation)],
-        push_names: vec![],
-        lids: vec![],
-        stickers: vec![],
-    };
-    assert!(worker.apply_history(history, true).1);
-    assert_eq!(
-        worker.archive.chat(id).unwrap().unwrap().name,
-        "Synthetic Channel"
-    );
-}
-
-#[test]
-fn synthetic_newsletter_metadata_before_message_does_not_create_chat() {
-    let (mut worker, _, _, _) = worker();
-    let id = "123456@newsletter";
-    worker.apply_newsletter_names(vec![(id.into(), "Synthetic Channel".into())], None);
-    assert!(worker.archive.chat(id).unwrap().is_none());
-    worker.ensure_chat(id, None);
-    assert_eq!(
-        worker.archive.chat(id).unwrap().unwrap().name,
-        "Synthetic Channel"
-    );
-}
-
-#[test]
-fn synthetic_newsletter_failed_lookup_retries_without_another_message() {
-    let (mut worker, _, _, _) = worker();
-    let id = "123456@newsletter";
-    worker.ensure_chat(id, None);
-    worker.newsletter_queue.clear();
-    worker.newsletter_running = true;
-    worker.apply_newsletter_names(Vec::new(), Some(id.into()));
-    assert!(worker.newsletter_requested.contains(id));
-    assert_eq!(worker.newsletter_retry.len(), 1);
-    worker.newsletter_retry[0].0 = Instant::now();
-    worker.pump_newsletter_info();
-    assert_eq!(worker.newsletter_queue.pop_front().as_deref(), Some(id));
-    worker.apply_newsletter_names(vec![(id.into(), "Channel".into())], Some(id.into()));
-    assert_eq!(worker.archive.chat(id).unwrap().unwrap().name, "Channel");
-}
-
-#[test]
-fn synthetic_newsletter_reconnect_defers_list_until_individual_lookup_finishes() {
-    let (mut worker, _, _, _) = worker();
-    let id = "123456@newsletter";
-    worker.ensure_chat(id, None);
-    worker.newsletter_running = true;
-    worker.fetch_subscribed_newsletters();
-    assert!(worker.newsletter_list_pending);
-    assert!(!worker.newsletter_list_running);
-    worker.apply_newsletter_names(vec![(id.into(), "Old name".into())], Some(id.into()));
-    assert!(worker.newsletter_list_pending);
-    worker.newsletter_list_pending = false;
-    worker.newsletter_list_running = true;
-    worker.apply_newsletter_names(vec![(id.into(), "New name".into())], None);
-    assert_eq!(worker.archive.chat(id).unwrap().unwrap().name, "New name");
-}
-
-#[test]
-fn synthetic_newsletter_retries_stop_until_reconnect_after_limit() {
-    let (mut worker, _, _, _) = worker();
-    let id = "123456@newsletter";
-    worker.ensure_chat(id, None);
-    worker.newsletter_queue.clear();
-    for attempt in 1..=8 {
-        worker.newsletter_running = true;
-        worker.apply_newsletter_names(Vec::new(), Some(id.into()));
-        assert_eq!(worker.newsletter_retry.len(), usize::from(attempt <= 7));
-        worker.newsletter_retry.clear();
-    }
-    worker.fetch_subscribed_newsletters();
-    assert!(!worker.newsletter_requested.contains(id));
-    assert!(!worker.newsletter_tries.contains_key(id));
-}
+mod group_names;
+mod newsletter;
+mod status_download;
 
 #[tokio::test]
 async fn completion_stale_media_sweep_releases_running_without_publishing() {
@@ -622,6 +452,7 @@ fn snapshot_history(update_id: &str, sender: &str, alias: (&str, &str)) -> Parse
         push_names: Vec::new(),
         lids: vec![(alias.0.into(), alias.1.into())],
         stickers: Vec::new(),
+        favorite_stickers: Vec::new(),
     }
 }
 
@@ -893,6 +724,7 @@ fn group_message_id_history_mapping_cannot_authorize_same_chunk_collision() {
             push_names: Vec::new(),
             lids: vec![("222@lid".into(), "111@s.whatsapp.net".into())],
             stickers: Vec::new(),
+            favorite_stickers: Vec::new(),
         },
         false,
     );
@@ -1024,6 +856,7 @@ fn group_message_id_collision_blocks_history_reaction_poll_and_revoke() {
             push_names: Vec::new(),
             lids: Vec::new(),
             stickers: Vec::new(),
+            favorite_stickers: Vec::new(),
         },
         false,
     );
@@ -1112,6 +945,7 @@ fn group_message_id_lookup_error_rolls_back_history_and_keeps_request_retryable(
             push_names: Vec::new(),
             lids: Vec::new(),
             stickers: Vec::new(),
+            favorite_stickers: Vec::new(),
         },
         false,
     );
@@ -1308,11 +1142,11 @@ fn attachment_mimes_follow_the_file_extension() {
 fn media_paths_keep_document_names_and_map_mimes() {
     let dir = Path::new("/cache");
     assert_eq!(
-        outbound::media_path(dir, "1@s.whatsapp.net", "ABC", "image/jpeg", None),
+        media_cache::media_path(dir, "1@s.whatsapp.net", "ABC", "image/jpeg", None),
         PathBuf::from("/cache/1_s_whatsapp_net-ABC.jpg")
     );
     assert_eq!(
-        outbound::media_path(
+        media_cache::media_path(
             dir,
             "1@s.whatsapp.net",
             "ABC",
@@ -1329,7 +1163,7 @@ fn media_paths_keep_document_names_and_map_mimes() {
 fn media_paths_drop_unsafe_sender_extensions() {
     let dir = Path::new("/cache");
     let path = |name: &str| {
-        outbound::media_path(
+        media_cache::media_path(
             dir,
             "1@s.whatsapp.net",
             "ABC",
@@ -1377,14 +1211,14 @@ fn media_paths_drop_unsafe_sender_extensions() {
 #[test]
 fn the_same_message_id_in_two_chats_gets_two_files() {
     let dir = Path::new("/cache");
-    let first = outbound::media_path(
+    let first = media_cache::media_path(
         dir,
         "1@s.whatsapp.net",
         "ABC",
         "application/pdf",
         Some("invoice.pdf"),
     );
-    let second = outbound::media_path(
+    let second = media_cache::media_path(
         dir,
         "2@s.whatsapp.net",
         "ABC",
@@ -1394,7 +1228,7 @@ fn the_same_message_id_in_two_chats_gets_two_files() {
     assert_ne!(first, second);
     assert_eq!(
         first,
-        outbound::media_path(
+        media_cache::media_path(
             dir,
             "1@s.whatsapp.net",
             "ABC",
@@ -1412,7 +1246,7 @@ fn promoting_a_download_never_replaces_an_existing_file() {
     let staged = dir.path().join(".download-1.tmp");
     std::fs::write(&staged, b"second").unwrap();
 
-    let promoted = outbound::promote_download(&staged, &destination, None).unwrap();
+    let promoted = media_cache::promote_download(&staged, &destination, None).unwrap();
 
     assert_eq!(promoted, dir.path().join("ABC-0b617fa3-invoice-1.pdf"));
     assert_eq!(std::fs::read(&destination).unwrap(), b"first");
@@ -1421,7 +1255,7 @@ fn promoting_a_download_never_replaces_an_existing_file() {
 
     let staged = dir.path().join(".download-2.tmp");
     std::fs::write(&staged, b"third").unwrap();
-    let again = outbound::promote_download(&staged, &destination, None).unwrap();
+    let again = media_cache::promote_download(&staged, &destination, None).unwrap();
     assert_eq!(again, dir.path().join("ABC-0b617fa3-invoice-2.pdf"));
     assert_eq!(std::fs::read(&again).unwrap(), b"third");
 
@@ -1429,7 +1263,7 @@ fn promoting_a_download_never_replaces_an_existing_file() {
     let staged = dir.path().join(".download-3.tmp");
     std::fs::write(&staged, b"fourth").unwrap();
     assert_eq!(
-        outbound::promote_download(&staged, &fresh, None).unwrap(),
+        media_cache::promote_download(&staged, &fresh, None).unwrap(),
         fresh
     );
     assert_eq!(std::fs::read(&fresh).unwrap(), b"fourth");
@@ -1437,7 +1271,7 @@ fn promoting_a_download_never_replaces_an_existing_file() {
     let staged = dir.path().join(".download-4.tmp");
     std::fs::write(&staged, b"fifth").unwrap();
     assert_eq!(
-        outbound::promote_download(&staged, &fresh, Some(&fresh)).unwrap(),
+        media_cache::promote_download(&staged, &fresh, Some(&fresh)).unwrap(),
         fresh
     );
     assert_eq!(std::fs::read(&fresh).unwrap(), b"fifth");
@@ -1455,7 +1289,7 @@ fn promoting_replaces_only_the_messages_own_numbered_file() {
     std::fs::write(&staged, b"new copy").unwrap();
 
     assert_eq!(
-        outbound::promote_download(&staged, &destination, Some(&own)).unwrap(),
+        media_cache::promote_download(&staged, &destination, Some(&own)).unwrap(),
         own
     );
     assert_eq!(std::fs::read(&own).unwrap(), b"new copy");
@@ -1470,7 +1304,8 @@ fn promoting_replaces_only_the_messages_own_numbered_file() {
     ] {
         let staged = dir.path().join(".download-2.tmp");
         std::fs::write(&staged, b"third").unwrap();
-        let promoted = outbound::promote_download(&staged, &destination, Some(&unrelated)).unwrap();
+        let promoted =
+            media_cache::promote_download(&staged, &destination, Some(&unrelated)).unwrap();
         assert_ne!(promoted, unrelated, "{unrelated:?}");
         assert!(promoted.starts_with(dir.path()));
         std::fs::remove_file(promoted).unwrap();
@@ -1480,7 +1315,7 @@ fn promoting_replaces_only_the_messages_own_numbered_file() {
 #[test]
 fn long_document_names_are_capped() {
     let name = format!("{}.pdf", "n".repeat(400));
-    let path = outbound::media_path(
+    let path = media_cache::media_path(
         Path::new("/cache"),
         "1@s.whatsapp.net",
         "ABC",
@@ -1497,10 +1332,10 @@ fn long_ids_and_chats_are_capped() {
     let id = "I".repeat(300);
     let chat = format!("{}@g.us", "9".repeat(300));
     let dir = Path::new("/cache");
-    let named = outbound::media_path(dir, &chat, &id, "application/pdf", Some("a.pdf"));
+    let named = media_cache::media_path(dir, &chat, &id, "application/pdf", Some("a.pdf"));
     let tag = named.file_name().unwrap().to_str().unwrap()[65..73].to_owned();
     assert_eq!(named, dir.join(format!("{}-{tag}-a.pdf", "I".repeat(64))));
-    let unnamed = outbound::media_path(dir, &chat, &id, "image/jpeg", None);
+    let unnamed = media_cache::media_path(dir, &chat, &id, "image/jpeg", None);
     assert_eq!(
         unnamed,
         dir.join(format!("{}-{}.jpg", "9".repeat(64), "I".repeat(64)))
@@ -3046,6 +2881,7 @@ fn forwarded_rows_keep_content_but_reset_conversation_state() {
             sender: "two@s.whatsapp.net".into(),
             from_me: false,
             emoji: "👍".into(),
+            count: None,
         }],
         edited: true,
         mentions: Vec::new(),
@@ -3164,6 +3000,95 @@ pub(in crate::backend::worker) fn worker() -> (
     (worker, events_rx, inbox, test_wa_events)
 }
 
+#[test]
+fn identity_reverse_map_tracks_learning_remapping_and_load() {
+    let (mut worker, _, _, _) = worker();
+    worker.learn_lid("900001", "15550001001");
+    assert_eq!(
+        worker
+            .identity
+            .pn_to_lid
+            .get("15550001001")
+            .map(String::as_str),
+        Some("900001")
+    );
+
+    worker.learn_lid("900001", "15550001002");
+    assert!(!worker.identity.pn_to_lid.contains_key("15550001001"));
+    assert_eq!(
+        worker
+            .identity
+            .pn_to_lid
+            .get("15550001002")
+            .map(String::as_str),
+        Some("900001")
+    );
+
+    worker.identity.lid_to_pn.clear();
+    worker.identity.pn_to_lid.clear();
+    worker.load_state();
+    assert_eq!(
+        worker.identity.lid_to_pn.get("900001").map(String::as_str),
+        Some("15550001002")
+    );
+    assert_eq!(
+        worker
+            .identity
+            .pn_to_lid
+            .get("15550001002")
+            .map(String::as_str),
+        Some("900001")
+    );
+}
+
+#[test]
+fn deferred_batch_holds_chat_and_status_snapshots_until_flushed() {
+    let (mut worker, events, _, _) = worker();
+    worker.ensure_chat("15550001001@s.whatsapp.net", Some("Ana"));
+
+    worker.deferred_snapshots = Some(DeferredSnapshots::default());
+    worker.emit_chat("900001@lid");
+    worker.learn_lid("900001", "15550001001");
+    assert!(matches!(events.try_recv(), Ok(Event::ChatIdentity { .. })));
+    worker.emit_chat("15550001001@s.whatsapp.net");
+    assert!(events.try_recv().is_err());
+
+    worker.emit_statuses();
+    worker.emit_statuses();
+    assert!(events.try_recv().is_err());
+    worker.flush_snapshots();
+    let mut kinds = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        kinds.push(match event {
+            Event::Statuses(_) => "statuses",
+            Event::ChatUpdated(_) => "chat",
+            _ => "other",
+        });
+    }
+    assert_eq!(kinds, ["statuses", "chat"]);
+}
+
+#[tokio::test]
+async fn offline_sync_completion_still_emits_held_statuses() {
+    let (mut worker, events, _, _) = worker();
+    worker.deferred_snapshots = Some(DeferredSnapshots {
+        statuses: true,
+        ..Default::default()
+    });
+    worker.emit_chat("15550001001@s.whatsapp.net");
+    worker
+        .handle_wa_event(Arc::new(wa_events::Event::OfflineSyncCompleted(
+            wa_events::OfflineSyncCompleted::builder().count(1).build(),
+        )))
+        .await;
+    assert!(worker.deferred_snapshots.is_none());
+    assert!(
+        events
+            .try_iter()
+            .any(|event| matches!(event, Event::Statuses(_)))
+    );
+}
+
 #[tokio::test]
 async fn sticker_updates_coalesce_until_flush_and_explicit_refresh_is_immediate() {
     let (mut worker, events, _inbox, _wa) = worker();
@@ -3174,6 +3099,7 @@ async fn sticker_updates_coalesce_until_flush_and_explicit_refresh_is_immediate(
                 push_names: vec![],
                 lids: vec![],
                 stickers: vec![wa::StickerMetadata::default()],
+                favorite_stickers: Vec::new(),
             },
             false,
         );
@@ -3445,6 +3371,7 @@ fn failed_history_commit_keeps_older_request_retryable() {
             push_names: Vec::new(),
             lids: Vec::new(),
             stickers: Vec::new(),
+            favorite_stickers: Vec::new(),
         },
         false,
     );
@@ -3485,6 +3412,7 @@ fn history_commit_failure_restores_identity_contacts_and_defers_requests() {
         push_names: vec![(LID.into(), "Synthetic Push".into())],
         lids: vec![(LID.into(), PN.into())],
         stickers: vec![wa::StickerMetadata::default()],
+        favorite_stickers: Vec::new(),
     };
     let (filed, committed) = worker.apply_history(history(), true);
     assert!(!committed);
@@ -3582,6 +3510,7 @@ fn history_unwind_restores_identity_contacts_archive_and_events() {
         push_names: vec![(LID.into(), "Synthetic Push".into())],
         lids: vec![(LID.into(), PN.into())],
         stickers: Vec::new(),
+        favorite_stickers: Vec::new(),
     };
     history::PANIC_AFTER_HISTORY_IDENTITIES.with(|flag| flag.set(true));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3814,8 +3743,10 @@ fn identity_merge_rollback_restores_pending_revoke_ownership() {
         batch.protect_state(false);
         batch.learn_lid("900001", "15550001001");
         assert!(batch.pending_revokes.is_empty());
+        assert!(batch.identity.pn_to_lid.contains_key("15550001001"));
     }
     assert_eq!(worker.canonical_str(alias), alias);
+    assert!(!worker.identity.pn_to_lid.contains_key("15550001001"));
     assert_eq!(
         worker
             .pending_revokes
@@ -3862,6 +3793,7 @@ fn history_commit_failure_keeps_pending_revoke_retryable() {
             push_names: Vec::new(),
             lids: Vec::new(),
             stickers: Vec::new(),
+            favorite_stickers: Vec::new(),
         }
     };
     assert!(!worker.apply_history(history(), true).1);
@@ -3940,6 +3872,7 @@ async fn confirmed_revoke_cannot_be_undone_by_failed_request() {
                     push_names: Vec::new(),
                     lids: Vec::new(),
                     stickers: Vec::new(),
+                    favorite_stickers: Vec::new(),
                 },
                 false,
             );
@@ -4186,6 +4119,7 @@ async fn identity_merge_routes_pending_send_edit_and_read_completions() {
         .handle_command(Command::Completed(Completion {
             generation: worker.session_generation,
             done: Done::Edited {
+                subscription: None,
                 chat: ALIAS.into(),
                 id: "sent".into(),
                 success: true,
@@ -4393,6 +4327,7 @@ async fn archive_read_failure_preserves_download_until_revalidation() {
                 view_once: false,
             },
             animated: false,
+            audio: None,
         };
         worker.archive.ensure_chat(chat, "Fixture").unwrap();
         worker.archive.insert_message(&message, Some(raw)).unwrap();
@@ -4588,6 +4523,7 @@ async fn stale_download_does_not_release_replacement_picker_request() {
                 view_once: false,
             },
             animated: false,
+            audio: None,
         };
         worker.archive.ensure_chat(chat, "Fixture").unwrap();
         worker
@@ -4736,6 +4672,32 @@ fn offline_avatar_preview_replies_without_queueing_a_thumbnail_retry() {
 }
 
 #[test]
+fn background_avatar_waits_while_syncing_but_preview_does_not() {
+    let (mut worker, events, _, _) = worker();
+    let dir = tempfile::tempdir().expect("avatar cache fixture");
+    worker.dirs = AppDirs::under(dir.path());
+    let id = "15550000201@s.whatsapp.net";
+    worker.syncing = true;
+
+    worker.fetch_avatar(id.into(), false);
+    assert!(events.try_recv().is_err());
+    assert!(worker.pending_avatars.contains_key(&(id.into(), false)));
+
+    worker.fetch_avatar_preview(id.into(), 23);
+    assert!(matches!(
+        events.try_recv().expect("preview response"),
+        Event::AvatarPreview {
+            request: 23,
+            path: None
+        }
+    ));
+    assert_eq!(worker.pending_avatars.len(), 1);
+
+    worker.retry_avatars();
+    assert!(worker.pending_avatars.contains_key(&(id.into(), false)));
+}
+
+#[test]
 fn logout_clears_history_sync_deadlines_requests_and_warnings() {
     let (mut worker, events, _inbox, _wa) = worker();
     let chat = "1@s.whatsapp.net".to_owned();
@@ -4862,11 +4824,14 @@ pub(super) mod receipt_tests {
 
         worker.send_files(
             PEER.into(),
-            paths.clone(),
-            Default::default(),
-            Some("caption".into()),
-            None,
-            Vec::new(),
+            FileSendRequest {
+                paths: paths.clone(),
+                documents: Default::default(),
+                caption: Some("caption".into()),
+                quoting: None,
+                mentions: Vec::new(),
+                hd: false,
+            },
         );
 
         let completions: Vec<_> = events
@@ -4906,9 +4871,9 @@ pub(super) mod receipt_tests {
             .handle_command(Command::Completed(Completion {
                 generation: 0,
                 done: Done::Edited {
+                    subscription: None,
                     chat: PEER.into(),
                     id: "edit".into(),
-
                     success: false,
                     content: Content::text("new"),
                     mentions: Vec::new(),
@@ -4931,9 +4896,9 @@ pub(super) mod receipt_tests {
             .handle_command(Command::Completed(Completion {
                 generation: 0,
                 done: Done::Edited {
+                    subscription: None,
                     chat: PEER.into(),
                     id: "edit".into(),
-
                     success: true,
                     content: Content::text("new"),
                     mentions: Vec::new(),
@@ -5206,6 +5171,7 @@ pub(super) mod receipt_tests {
                 push_names: Vec::new(),
                 lids: Vec::new(),
                 stickers: Vec::new(),
+                favorite_stickers: Vec::new(),
             },
             true,
         );
@@ -5251,6 +5217,7 @@ pub(super) mod receipt_tests {
                 push_names: vec![(PEER.into(), "Peer".into())],
                 lids: Vec::new(),
                 stickers: Vec::new(),
+                favorite_stickers: Vec::new(),
             },
             true,
         );
@@ -5637,6 +5604,7 @@ pub(super) mod receipt_tests {
             push_names: Vec::new(),
             lids: Vec::new(),
             stickers: Vec::new(),
+            favorite_stickers: Vec::new(),
         }
     }
 
@@ -6663,6 +6631,50 @@ mod maintenance {
     }
 
     #[test]
+    fn media_relocation_repairs_and_forgets_sticker_sounds() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut worker, _, _, _) = worker();
+        worker.dirs = AppDirs::under(root.path());
+        worker.archive.ensure_chat(PEER, "Fixture").unwrap();
+        let cache = worker.dirs.media_cache_dir();
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("moved.ogg"), b"sound").unwrap();
+        let image = root.path().join("image.webp");
+        std::fs::write(&image, b"image").unwrap();
+        for (id, name) in [("MOVED", "moved.ogg"), ("MISSING", "missing.ogg")] {
+            let mut row = crate::archive::tests::message(PEER, id, 10, false);
+            let image_media = media(Some(&"image/webp".to_owned()), None, None, None);
+            let audio_media = media(Some(&"audio/ogg".to_owned()), None, None, None);
+            row.content = Content::Sticker {
+                media: crate::model::Media {
+                    path: Some(image.clone()),
+                    ..image_media
+                },
+                animated: false,
+                audio: Some(crate::model::StickerSound {
+                    media: crate::model::Media {
+                        path: Some(root.path().join("old").join(name)),
+                        ..audio_media
+                    },
+                    seconds: Some(2),
+                }),
+            };
+            worker.archive.insert_message(&row, None).unwrap();
+        }
+        let mut relocation = Relocation::default();
+        while !worker.relocate_step(&mut relocation, 1) {}
+        let sound_path = |id| {
+            stored(&worker, PEER, id)
+                .content
+                .sticker_audio()
+                .and_then(|sound| sound.media.path.clone())
+        };
+        assert_eq!(sound_path("MOVED"), Some(cache.join("moved.ogg")));
+        assert_eq!(sound_path("MISSING"), None);
+        assert_eq!((relocation.moved, relocation.forgotten), (1, 1));
+    }
+
+    #[test]
     fn a_finished_re_derive_refreshes_the_open_transcript() {
         let (mut worker, events, _, _) = worker();
         stale_archive(&mut worker, 3);
@@ -7233,4 +7245,152 @@ fn transcript_correlation_queued_older_retries_after_timeout() {
         })
     ));
     assert!(matches!(events.try_recv(), Ok(Event::Error(_))));
+}
+#[tokio::test]
+async fn link_phone_check_reports_unavailable_without_a_connection() {
+    let (mut worker, events, _, _) = worker();
+    worker
+        .handle_command(Command::CheckLinkPhone {
+            phone: "12025550137".into(),
+            request: 42,
+        })
+        .await;
+    assert!(events.try_iter().any(|event| matches!(
+        event,
+        Event::LinkPhoneChecked {
+            request: 42,
+            status: crate::backend::LinkPhoneStatus::Uncertain,
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
+async fn stale_link_phone_result_is_not_delivered() {
+    let (mut worker, events, _, _) = worker();
+    worker
+        .handle_command(Command::Completed(Completion {
+            generation: worker.session_generation.wrapping_add(1),
+            done: Done::LinkPhoneChecked {
+                phone: "12025550137".into(),
+                request: 42,
+                status: crate::backend::LinkPhoneStatus::Registered,
+                lid: None,
+            },
+        }))
+        .await;
+    assert!(
+        !events
+            .try_iter()
+            .any(|event| matches!(event, Event::LinkPhoneChecked { .. }))
+    );
+}
+
+#[tokio::test]
+async fn shared_links_are_stored_loaded_and_removed() {
+    let (mut worker, events, _, _) = worker();
+    let uri = "whatsapp://send?text=synthetic".to_owned();
+    worker
+        .handle_command(Command::SaveSharedLink(uri.clone(), 1))
+        .await;
+    assert!(events.try_iter().any(|event| matches!(
+        event,
+        Event::SharedLinkSaved { uri: saved_uri, saved: true, request: 1 } if saved_uri == uri
+    )));
+    worker.handle_command(Command::LoadSharedLinks).await;
+    assert!(events.try_iter().any(|event| matches!(
+        event,
+        Event::SharedLinksLoaded { links: Some(links) } if links == vec![uri.clone()]
+    )));
+    worker
+        .handle_command(Command::RemoveSharedLink(0, uri))
+        .await;
+    assert!(events.try_iter().any(|event| matches!(
+        event,
+        Event::SharedLinksLoaded { links: Some(links) } if links.is_empty()
+    )));
+}
+
+#[tokio::test]
+async fn shared_link_save_reports_invalid_stored_data() {
+    let (mut worker, events, _, _) = worker();
+    worker
+        .archive
+        .set_meta("shared_link_texts", "invalid")
+        .unwrap();
+    let uri = "whatsapp://send?text=synthetic".to_owned();
+    worker
+        .handle_command(Command::SaveSharedLink(uri.clone(), 2))
+        .await;
+    assert!(events.try_iter().any(|event| matches!(
+        event,
+        Event::SharedLinkSaved { uri: saved_uri, saved: false, request: 2 } if saved_uri == uri
+    )));
+    assert_eq!(
+        worker.archive.meta("shared_link_texts").unwrap().as_deref(),
+        Some("invalid")
+    );
+}
+
+#[tokio::test]
+async fn upload_steps_reach_the_interface_only_for_the_current_session() {
+    let (mut worker, events, _inbox, _wa) = worker();
+    let current = worker.session_generation;
+    for generation in [current, current + 1] {
+        for done in [
+            Done::UploadProgress {
+                chat: "1@s.whatsapp.net".into(),
+                id: "upload".into(),
+                percent: 40,
+            },
+            Done::AttachmentRefused { converting: true },
+            Done::AttachmentRefused { converting: false },
+        ] {
+            worker
+                .handle_command(Command::Completed(Completion { generation, done }))
+                .await;
+        }
+    }
+    let seen: Vec<_> = events.try_iter().collect();
+    assert_eq!(seen.len(), 3);
+    assert!(matches!(seen[0], Event::UploadProgress { percent: 40, .. }));
+    assert!(matches!(&seen[1], Event::Info(text)
+        if *text == crate::media_metadata::conversion_notice()));
+    assert!(matches!(&seen[2], Event::Info(text)
+        if *text == crate::media_metadata::chat_notice()));
+
+    worker
+        .handle_command(Command::Completed(Completion {
+            generation: current,
+            done: Done::UploadEnded {
+                chat: "1@s.whatsapp.net".into(),
+                id: "upload".into(),
+            },
+        }))
+        .await;
+    assert!(matches!(events.try_recv(), Ok(Event::UploadEnded { .. })));
+}
+
+#[tokio::test]
+async fn files_sent_without_a_connection_are_reported_as_failed() {
+    let (mut worker, events, _inbox, _wa) = worker();
+    worker
+        .handle_command(Command::SendFiles {
+            chat: "1@s.whatsapp.net".into(),
+            paths: vec!["one.jpg".into(), "two.mp4".into()],
+            documents: Default::default(),
+            caption: None,
+            quoting: None,
+            mentions: Vec::new(),
+            hd: true,
+        })
+        .await;
+    let seen: Vec<_> = events.try_iter().collect();
+    assert_eq!(
+        seen.iter()
+            .filter(|event| matches!(event, Event::AttachmentCompleted { success: false, .. }))
+            .count(),
+        2
+    );
+    assert!(matches!(seen.last(), Some(Event::Error(_))));
 }

@@ -1,0 +1,112 @@
+name: Coverage
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coverage-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    # Same image as the check job in ci.yml: libadwaita 1.10 is not packaged on Ubuntu.
+    container: registry.fedoraproject.org/fedora:45@sha256:f5afe36c8ddb2aa5333597e900f53c5ed0267d9ebb27be765dc8ec2633aa1648
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          components: llvm-tools-preview
+      - name: System dependencies
+        run: dnf install -y --setopt=install_weak_deps=False gcc gcc-c++ git gettext gtk4-devel libadwaita-devel gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-openh264 dbus-daemon cmake libseccomp-devel fontconfig-devel perl make tar zstd
+      - name: Headless Wayland compositor
+        run: dnf install -y --setopt=install_weak_deps=False mutter mutter-devel mesa-dri-drivers
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        with:
+          key: coverage
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-llvm-cov
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: Measure coverage
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov --locked --no-report
+          for lang in $(cat po/LINGUAS); do
+            mkdir -p "target/locale/$lang/LC_MESSAGES"
+            msgfmt --check -o "target/locale/$lang/LC_MESSAGES/zaptide.mo" "po/$lang.po"
+          done
+          cargo llvm-cov --locked --no-report --lib -- i18n::tests::explicit_languages_use_their_own_catalogues --ignored --exact
+          for test in \
+            application::sidebar_runtime_tests::spanish_dialogs::contact_details_and_forward_counts_use_spanish \
+            application::tests::preference_coordination_propagates_and_persists_changes \
+            application::history_runtime_tests::channel_refresh_merges_cached_and_remote_posts_in_order \
+            application::sidebar_runtime_tests::channel_actions::channel_invites_and_management_respect_membership \
+            application::sidebar_runtime_tests::logout_and_account_switch_cancel_pending_restore \
+            application::sticker_picker::sticker_menu_tests::sticker_picker_shows_favorite_page \
+            application::sticker_picker::sticker_menu_tests::sticker_picker_shows_local_pack_pages \
+            application::sticker_picker::sticker_menu_tests::sticker_picker_has_one_interactive_target_per_tile \
+            application::rows::tests::album_context_menu_targets_the_clicked_photo \
+            application::composer::tests::wrap_selection_toggles_markers_and_inserts_pairs \
+            application::composer::tests::space_skips_over_a_closing_marker_after_its_word \
+            native_media_widgets::playback_tests::inline_gifs_release_playback_when_unmapped; do
+            timeout 90s .github/tests/run-wayland cargo llvm-cov --locked --no-report \
+              --lib -- "$test" --ignored --exact | tee "$RUNNER_TEMP/wayland-test.log"
+            grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/wayland-test.log"
+          done
+          for test in \
+            application::dialogs::contact_dialog_tests::new_contact_escape_cancels_and_return_submits_only_valid_numbers \
+            application::tests::tray_relaunch_and_links_bring_the_window_back \
+            application::list_members_picker::tests::picker_search_keyboard_apply_and_cancel_preserve_hidden_members \
+            application::sidebar_runtime_tests::archived_chats::archived_chats_flow \
+            application::sidebar_runtime_tests::archived_focus::archived_keyboard_focus_survives_entering_and_returning \
+            application::sidebar_runtime_tests::archive_uncertainty::archive_uncertainty_keyboard_target_and_stale_acknowledgement \
+            native_media_widgets::text_bubble::tests::pointer_tracks_links_with_native_wayland_motion \
+            application::motion::tests::wheel_input_stops_an_active_glide \
+            application::transcript_view::tests::older_button_follows_the_scroll_position \
+            application::chats::account_selection_tests::missing_geometry_does_not_force_top; do
+            timeout 90s .github/tests/run-wayland --input cargo llvm-cov --locked --no-report \
+              --lib -- "$test" --ignored --exact | tee "$RUNNER_TEMP/wayland-test.log"
+            grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/wayland-test.log"
+          done
+          cargo llvm-cov report --lcov --output-path lcov.info --ignore-filename-regex '(^|/)vendor/'
+        env:
+          ZAPTIDE_REQUIRE_GST: '1'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lcov
+          path: lcov.info
+          retention-days: 7
+
+  upload:
+    needs: measure
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lcov
+      - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: lcov.info
+          fail_ci_if_error: false

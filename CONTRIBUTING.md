@@ -6,6 +6,18 @@ Contributions can be bug reports, translations, documentation or code. Read
 [AGENTS.md](AGENTS.md) and the relevant
 [architecture contracts](docs/architecture-contracts.md).
 
+## Project scope
+
+ZapTide aims for feature parity with WhatsApp as a native GNOME client.
+Contributions should support features available in WhatsApp or improve the
+client's native integration, accessibility, reliability, or security.
+
+Features that go beyond WhatsApp's functionality are out of scope. This includes
+recovering messages deleted by their sender, bypassing privacy controls, and
+other hacks that change the service's intended behavior. ZapTide is an
+unofficial client, and following this policy does not guarantee that an account
+will not be suspended.
+
 ## Discuss the change
 
 Search existing issues and pull requests before opening another one. Use the
@@ -112,17 +124,59 @@ Do not equate compilation with visual verification. Use synthetic screenshots.
 
 The `demo` feature produces them: it replaces the backend with invented
 chats and saves two PNGs of the window, so no archive is opened and no chat
-is real. It is never part of a release build. Run it under a display, for
-example with `xvfb-run`:
+is real. It is never part of a release build. Run it under a private headless Wayland compositor:
 
 ```sh
 ZAPTIDE_DEMO_DIR=/tmp/shots ZAPTIDE_DEMO_NAME=dark \
-  GDK_BACKEND=x11 GSK_RENDERER=cairo xvfb-run -a \
+  .github/tests/run-wayland \
   cargo run --features demo
 ```
 
 Set `theme` (and `custom_theme`) in `settings.json` under a throwaway
 `XDG_CONFIG_HOME` to capture the light and custom palettes.
+
+## Benchmarks
+
+Run the synthetic CPU benchmark scenarios without collecting timings:
+
+```sh
+cargo test --locked --bench projection --bench media_thumbnail --features benchmarks -- --test
+```
+
+The list benchmarks measure projection replacement, ID selection and filtering
+at 1,000 and 10,000 chats. The history benchmarks trim message IDs from either
+end of a window; they do not load or paginate messages. The media benchmarks
+decode and resize in-memory PNG, JPEG and WebP images, and decode a small inline
+PNG. These scenarios do not measure GTK interactions,
+file I/O or perceived latency. The CodSpeed workflow uses CPU simulation, not
+walltime; results from a local test run are not a CodSpeed baseline.
+Pull requests from forks only build the benchmarks on Fedora 45 without
+CodSpeed credentials. Pushes to `main`, manual runs and same-repository pull
+requests transfer both executables to an Ubuntu 26.04 runner and use GitHub
+OIDC for the CodSpeed CPU simulation outside Docker.
+
+To build the same CPU suites locally, install `cargo-codspeed` 6.1.0 and run:
+
+```sh
+cargo codspeed build --locked --features benchmarks --measurement-mode simulation --bench projection --bench media_thumbnail
+```
+
+Running `cargo codspeed run` alone checks the scenarios but does not measure
+them. The workflow pins the simulator version and fixes glibc allocation
+thresholds during measurement to reduce variation between runs. Compare
+results only with runs using the same settings.
+
+Run `python3 .github/tests/gtk-walltime.py` with the private Mutter test
+dependencies and glycin loaders installed. The script builds one test binary
+with the `benchmarks` feature and runs it with the accessibility bridge disabled
+on a private bus. It discards one warm-up run and
+reports the median and quartiles of seven fresh sessions. Each session measures
+population of 300 chats, the median of 12 clicks to select empty chats,
+application of a synthetic 60-message response, opening a local PNG until
+Copy Image is enabled, and the final search key until the matching row maps.
+Times include fixture checks and two GTK ticks. They exclude startup, network
+and archive access and do not establish when pixels reached the display.
+Use the results for local diagnostics, not as regression thresholds.
 
 ## Commits and pull requests
 
@@ -136,7 +190,9 @@ Set `theme` (and `custom_theme`) in `settings.json` under a throwaway
   follow the template unless the maintainer requests another format, and link the issue. Use
   `Closes #NUMBER` only when merging the PR should resolve that issue.
 - Include commands/results, limitations, and synthetic UI evidence when useful.
-  Update the relevant user guide or translated strings when behaviour changes.
+  Update translated strings when behaviour changes. When users will notice the
+  change, open a matching pull request against the ZapTide pages of the Luminus
+  wiki in the `website` repository and link it.
   The README is an entry point, not a record of each fix; edit it only when its
   overview, installation steps or essential warnings need to change.
 - Respond to review and re-run affected checks after changes. Prefer a draft PR

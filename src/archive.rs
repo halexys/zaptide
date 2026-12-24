@@ -10,10 +10,13 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::model::{Chat, ChatKind, Content, Delivery, Message};
 
 mod calls;
+mod channels;
 mod contacts;
 mod deletion;
+mod derived;
 mod encryption;
 mod identity;
+mod lists;
 mod secrets;
 pub(crate) use encryption::{
     Database as EncryptedDatabase, device_store_key, key_literal as sqlcipher_key_literal,
@@ -21,29 +24,38 @@ pub(crate) use encryption::{
 };
 pub use encryption::{
     archive_key_identity, copy_archive_key, forget_archive_key, forget_handed_over_key,
-    hand_over_archive_keys,
 };
 mod expiry;
 mod media;
 mod pins;
 mod polls;
+mod read_state;
 mod receipts;
 mod remote_deletions;
 mod row;
+mod shared_links;
 mod stars;
+mod statuses;
 #[allow(unused_imports)]
 pub use expiry::ExpiredMessage;
+pub use lists::{ListRecovery, RecoveryOutcome};
 pub use pins::PinnedMessage;
 pub use polls::PollVote;
 pub use remote_deletions::{RemoteDeletion, RemoteDeletionKind};
 pub use stars::StarredMessage;
+pub use statuses::StoredStatus;
 
 #[derive(Clone, Debug)]
 pub struct PhoneSticker {
     pub hash: String,
     pub raw: Vec<u8>,
+    #[cfg(test)]
     pub last_used: i64,
     pub path: Option<std::path::PathBuf>,
+    #[cfg(test)]
+    pub favorite: bool,
+    #[cfg(test)]
+    pub recent: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -52,30 +64,26 @@ pub struct ArchivedSticker {
     pub path: std::path::PathBuf,
 }
 
-/// A stored row as a re-derive pass read it.
-#[derive(Clone, Debug)]
-pub struct DerivedSource {
-    pub rowid: i64,
-    pub chat: String,
-    pub id: String,
-    pub raw: Vec<u8>,
-    content_json: String,
-    pub content: Content,
-    pub edited: bool,
-    mentions_json: String,
-    pub mentions: Vec<crate::model::MentionRef>,
-    thumbnail: Option<Vec<u8>>,
-    forwarded: bool,
-}
-
 pub struct Archive {
     connection: Connection,
 }
 
 pub type Result<T> = std::result::Result<T, rusqlite::Error>;
+#[derive(Clone, Copy)]
+pub(crate) struct ArchiveIntent {
+    pub sequence: i64,
+    pub archived: bool,
+    pub local: bool,
+}
 type PendingQuotedMessage = (String, String, String, Vec<u8>);
 type FailedQuotedMessage = (String, Vec<u8>);
-type MediaPathRow = (i64, String, String, Option<std::path::PathBuf>);
+type MediaPathRow = (
+    i64,
+    String,
+    String,
+    Option<std::path::PathBuf>,
+    Option<std::path::PathBuf>,
+);
 
 struct StoredMessageProjection {
     status: i64,
@@ -97,10 +105,10 @@ const BATCH: &str = "archive_batch";
 /// Statements prepared once and reused: the hot reads and the history,
 /// receipt and re-derive writes. Keep it at least the number of
 /// `prepare_cached` call sites so none of them is evicted.
-const CACHED_STATEMENTS: usize = 20;
+const CACHED_STATEMENTS: usize = 24;
 
 fn preserve_media_path(existing: &Content, incoming: &mut Content) {
-    let (existing_media, incoming_media) = match (existing, incoming) {
+    let (existing_media, incoming_media) = match (existing, &mut *incoming) {
         (Content::Image { media: old, .. }, Content::Image { media: new, .. })
         | (Content::Video { media: old, .. }, Content::Video { media: new, .. })
         | (Content::Audio { media: old, .. }, Content::Audio { media: new, .. })
@@ -110,6 +118,23 @@ fn preserve_media_path(existing: &Content, incoming: &mut Content) {
     };
     if existing_media.path.is_some() {
         incoming_media.path = existing_media.path.clone();
+    }
+    // Keep an already downloaded sticker sound across re-derives: the raw
+    // message has the keys, but the file on disk is the only copy once
+    // fetched. A missing sound still downloads again.
+    if let (
+        Content::Sticker {
+            audio: Some(old_audio),
+            ..
+        },
+        Content::Sticker {
+            audio: Some(new_audio),
+            ..
+        },
+    ) = (existing, &mut *incoming)
+        && old_audio.media.path.is_some()
+    {
+        new_audio.media.path = old_audio.media.path.clone();
     }
 }
 
@@ -133,6 +158,42 @@ fn keep_answer<'a>(stored: Option<&str>, content: &'a Content) -> std::borrow::C
         .filter(|answer| content.choice(answer).is_some())
         .and_then(|answer| content.with_answer(Some(answer.to_owned())))
         .map_or(std::borrow::Cow::Borrowed(content), std::borrow::Cow::Owned)
+}
+
+/// Keeps server poll tallies and our own selection across channel re-inserts
+/// whose plaintext body carries only the poll definition.
+fn keep_channel_poll_state(stored: Option<&str>, content: &mut Content, chat: &str) {
+    if !crate::model::is_channel_id(chat) {
+        return;
+    }
+    let Content::Poll {
+        options: new_options,
+        state: new_state,
+        ..
+    } = content
+    else {
+        return;
+    };
+    let Some(Content::Poll {
+        options: old_options,
+        state: old_state,
+        ..
+    }) = stored.and_then(|json| serde_json::from_str::<Content>(json).ok())
+    else {
+        return;
+    };
+    if old_options != *new_options {
+        return;
+    }
+    if new_state.selected.is_empty() && !old_state.selected.is_empty() {
+        new_state.selected = old_state.selected;
+    }
+    if new_state.counts.iter().all(|&count| count == 0)
+        && old_state.counts.iter().any(|&count| count > 0)
+    {
+        new_state.counts = old_state.counts;
+        new_state.voters = old_state.voters;
+    }
 }
 
 /// History rows often omit reactions. Keep any already stored when the
@@ -185,6 +246,9 @@ CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS address_book (
+    id TEXT PRIMARY KEY
+);
 CREATE TABLE IF NOT EXISTS lids (
     lid TEXT PRIMARY KEY,
     pn TEXT NOT NULL
@@ -194,7 +258,10 @@ CREATE TABLE IF NOT EXISTS stickers (
     raw BLOB NOT NULL,
     last_used INTEGER NOT NULL DEFAULT 0,
     weight REAL NOT NULL DEFAULT 0,
-    path TEXT
+    path TEXT,
+    favorite INTEGER NOT NULL DEFAULT 0,
+    favorite_at INTEGER NOT NULL DEFAULT 0,
+    recent INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS group_receipts (
     chat TEXT NOT NULL,
@@ -215,9 +282,17 @@ END;
 const CHAT_COLUMNS: &str =
     "c.id, c.name, c.kind, c.last_activity, c.unread, c.archived, c.pinned, c.muted_until,
                     m.from_me, m.sender_name, m.content, m.status, m.sender, c.participants, c.read_only,
-                    c.pinned_at, c.ephemeral_expiration, c.locked, c.admin";
+                    c.pinned_at, c.ephemeral_expiration, c.locked, c.admin, c.archive_uncertainty_token,
+                    c.channel_meta";
 
 const MIGRATIONS: &[(&str, &str, &str)] = &[
+    ("chats", "channel_meta", "TEXT"),
+    ("messages", "server_id", "INTEGER"),
+    ("messages", "hd_image_parent", "TEXT"),
+    ("chats", "archive_uncertain", "INTEGER NOT NULL DEFAULT 0"),
+    ("chats", "archive_uncertainty_token", "TEXT"),
+    ("chats", "archive_sequence", "INTEGER"),
+    ("chats", "archive_local", "INTEGER"),
     ("messages", "thumbnail", "BLOB"),
     ("messages", "mentions", "TEXT NOT NULL DEFAULT '[]'"),
     ("chats", "participants", "TEXT NOT NULL DEFAULT '[]'"),
@@ -244,6 +319,9 @@ const MIGRATIONS: &[(&str, &str, &str)] = &[
     ("chats", "mute_updated_at", "INTEGER"),
     ("chats", "locked", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "lock_updated_at", "INTEGER"),
+    ("stickers", "favorite", "INTEGER NOT NULL DEFAULT 0"),
+    ("stickers", "favorite_at", "INTEGER NOT NULL DEFAULT 0"),
+    ("stickers", "recent", "INTEGER NOT NULL DEFAULT 1"),
     // When a disappearing message runs out, in seconds; null when it never does.
     ("messages", "expires_at", "INTEGER"),
     ("messages", "kept", "INTEGER NOT NULL DEFAULT 0"),
@@ -311,7 +389,9 @@ impl Archive {
     /// archives before their first encrypted use. Never falls back to plaintext.
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let key = encryption::key_for(path)?;
-        Self::open_with_key(path, &key)
+        let archive = Self::open_with_key(path, &key)?;
+        encryption::retire_handed_over_key(path);
+        Ok(archive)
     }
 
     fn open_with_key(path: &Path, key: &[u8; 32]) -> anyhow::Result<Self> {
@@ -345,6 +425,7 @@ impl Archive {
         transaction.execute_batch(stars::SCHEMA)?;
         transaction.execute_batch(pins::SCHEMA)?;
         transaction.execute_batch(remote_deletions::SCHEMA)?;
+        transaction.execute_batch(statuses::SCHEMA)?;
         for (table, column, definition) in MIGRATIONS {
             let columns = transaction
                 .prepare(&format!("PRAGMA table_xinfo({table})"))?
@@ -357,22 +438,48 @@ impl Archive {
                 ))?;
             }
         }
+        transaction.execute(
+            "UPDATE chats SET archive_uncertainty_token = hex(randomblob(16))
+             WHERE archive_uncertain != 0 AND archive_uncertainty_token IS NULL",
+            [],
+        )?;
         transaction.execute_batch(
             "CREATE INDEX IF NOT EXISTS messages_quoted_status ON messages(status, from_me)
              WHERE quoted IS NOT NULL AND raw IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS chats_archive_sequence ON chats(archive_sequence);
              CREATE INDEX IF NOT EXISTS messages_answer_parent ON messages(
                  chat, (CASE WHEN json_valid(quoted) THEN json_extract(quoted, '$.id') END), status)
-             WHERE from_me = 1 AND quoted IS NOT NULL AND raw IS NOT NULL;",
+             WHERE from_me = 1 AND quoted IS NOT NULL AND raw IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS group_receipts_recipient ON group_receipts(recipient);",
         )?;
         transaction.execute_batch(expiry::INDEX)?;
         transaction.execute_batch(&calls::schema())?;
+        transaction.execute_batch(channels::SCHEMA)?;
         transaction.execute_batch(media::SCHEMA)?;
+        transaction.execute_batch(
+            "CREATE INDEX IF NOT EXISTS messages_hd_image_parent
+             ON messages (chat, hd_image_parent)
+             WHERE hd_image_parent IS NOT NULL;
+             CREATE TRIGGER IF NOT EXISTS delete_hd_copies AFTER DELETE ON messages
+             WHEN OLD.hd_image_parent IS NULL BEGIN
+                 DELETE FROM messages
+                 WHERE chat = OLD.chat AND hd_image_parent = OLD.id
+                   AND sender = OLD.sender AND from_me = OLD.from_me;
+             END;",
+        )?;
         transaction.commit()?;
         connection.set_prepared_statement_cache_capacity(CACHED_STATEMENTS);
         let archive = Self { connection };
-        for (lid, pn) in archive.lids()? {
-            archive.put_lid(&lid, &pn)?;
+        let started = std::time::Instant::now();
+        let lids = archive.lids()?;
+        for (lid, pn) in &lids {
+            archive.put_lid(lid, pn)?;
         }
+        log::info!(
+            "startup lid replay: {} mappings in {:?}",
+            lids.len(),
+            started.elapsed()
+        );
         Ok(archive)
     }
 
@@ -401,7 +508,7 @@ impl Archive {
     }
 
     /// Runs `work` as one unit: all of its writes or none.
-    fn atomic<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub(crate) fn atomic<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
         self.begin_batch()?;
         match work() {
             Ok(value) => {
@@ -417,16 +524,21 @@ impl Archive {
 
     /// Creates a chat or replaces a phone-number title with a better name.
     pub fn upsert_chat(&self, chat: &Chat) -> Result<()> {
+        let channel_meta = chat
+            .channel
+            .as_ref()
+            .and_then(|info| serde_json::to_string(info).ok());
         self.connection.execute(
-            "INSERT INTO chats (id, name, kind, last_activity, unread, archived, pinned, muted_until, pinned_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO chats (id, name, kind, last_activity, unread, archived, pinned, muted_until, pinned_at, channel_meta)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 last_activity = MAX(last_activity, excluded.last_activity),
-                archived = excluded.archived,
+                archived = CASE WHEN archive_sequence IS NULL THEN excluded.archived ELSE archived END,
                 pinned = CASE WHEN pin_updated_at IS NULL THEN excluded.pinned ELSE pinned END,
                 pinned_at = CASE WHEN pin_updated_at IS NULL THEN excluded.pinned_at ELSE pinned_at END,
-                muted_until = CASE WHEN mute_updated_at IS NULL THEN excluded.muted_until ELSE muted_until END",
+                muted_until = CASE WHEN mute_updated_at IS NULL THEN excluded.muted_until ELSE muted_until END,
+                channel_meta = COALESCE(excluded.channel_meta, channel_meta)",
             params![
                 chat.id,
                 chat.name,
@@ -437,6 +549,7 @@ impl Archive {
                 chat.pinned,
                 chat.muted_until,
                 chat.pinned_at,
+                channel_meta,
             ],
         )?;
         Ok(())
@@ -487,12 +600,96 @@ impl Archive {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn set_archived(&self, id: &str, archived: bool) -> Result<()> {
-        self.connection.execute(
+        self.set_archived_checked(id, archived).map(|_| ())
+    }
+
+    pub(crate) fn set_archived_checked(&self, id: &str, archived: bool) -> Result<bool> {
+        let changed = self.connection.execute(
             "UPDATE chats SET archived = ?2 WHERE id = ?1",
             params![id, archived],
         )?;
-        Ok(())
+        Ok(changed != 0)
+    }
+
+    pub(crate) fn archive_intent(&self, id: &str) -> Result<Option<ArchiveIntent>> {
+        self.connection
+            .query_row(
+                "SELECT archive_sequence, archived, archive_local FROM chats
+             WHERE id = ?1 AND archive_sequence IS NOT NULL",
+                [id],
+                |row| {
+                    Ok(ArchiveIntent {
+                        sequence: row.get(0)?,
+                        archived: row.get(1)?,
+                        local: row.get(2)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    pub(crate) fn observe_archived(&self, id: &str, archived: bool, local: bool) -> Result<bool> {
+        self.atomic(|| {
+            let sequence: i64 = self.connection.query_row(
+                "SELECT COALESCE(MAX(archive_sequence), 0) FROM chats", [], |row| row.get(0),
+            )?;
+            let sequence = sequence.checked_add(1).ok_or(rusqlite::Error::IntegralValueOutOfRange(0, sequence))?;
+            Ok(self.connection.execute(
+                "UPDATE chats SET archived = ?2, archive_sequence = ?3, archive_local = ?4 WHERE id = ?1",
+                params![id, archived, sequence, local],
+            )? != 0)
+        })
+    }
+
+    pub(crate) fn observe_remote_archived(
+        &self,
+        id: &str,
+        name: &str,
+        archived: bool,
+    ) -> Result<()> {
+        self.atomic(|| {
+            self.ensure_chat(id, name)?;
+            if !self.observe_archived(id, archived, false)? {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn has_uncertain_archives(&self) -> Result<bool> {
+        self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chats WHERE archive_uncertain != 0)",
+            [],
+            |row| row.get(0),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn archive_uncertainty(&self, id: &str) -> Result<Option<String>> {
+        self.connection
+            .query_row(
+                "SELECT archive_uncertainty_token FROM chats WHERE id = ?1 AND archive_uncertain != 0",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
+    pub(crate) fn acknowledge_archive_uncertainty(&self, id: &str, token: &str) -> Result<bool> {
+        Ok(self.connection.execute(
+            "UPDATE chats SET archive_uncertain = 0, archive_uncertainty_token = NULL
+             WHERE id = ?1 AND archive_uncertain != 0 AND archive_uncertainty_token = ?2 AND locked = 0",
+            params![id, token],
+        )? != 0)
+    }
+
+    pub(crate) fn mark_archive_uncertain(&self, id: &str) -> Result<bool> {
+        Ok(self.connection.execute(
+            "UPDATE chats SET archive_uncertain = 1, archive_uncertainty_token = hex(randomblob(16)) WHERE id = ?1",
+            [id],
+        )? != 0)
     }
 
     pub fn set_pinned(&self, id: &str, pinned: bool) -> Result<()> {
@@ -571,116 +768,6 @@ impl Archive {
             .map(Option::flatten)
     }
 
-    pub fn mark_read(&self, id: &str) -> Result<()> {
-        self.connection.execute(
-            "UPDATE chats SET unread = 0,
-             read_through = MAX(COALESCE(read_through, 0), last_activity) WHERE id = ?1",
-            params![id],
-        )?;
-        Ok(())
-    }
-
-    /// A read on another device covers messages up to its position, not newer
-    /// arrivals. Keep the position across restarts and history replays.
-    pub fn mark_read_through(&self, id: &str, timestamp: i64) -> Result<()> {
-        self.connection.execute(
-            "UPDATE chats SET read_through = MAX(COALESCE(read_through, 0), ?2),
-             unread = MIN(unread, (SELECT COUNT(*) FROM messages
-                 WHERE chat = ?1 AND from_me = 0
-                 AND timestamp > MAX(COALESCE(read_through, 0), ?2))) WHERE id = ?1",
-            params![id, timestamp],
-        )?;
-        Ok(())
-    }
-
-    /// A message id disambiguates rapid messages with the same second-level
-    /// timestamp. A receipt for the first must leave the later messages unread.
-    pub fn mark_read_to(&self, chat: &str, message: &str) -> Result<()> {
-        self.connection.execute(
-            "UPDATE chats SET
-             read_through = MAX(COALESCE(read_through, 0),
-                 (SELECT timestamp FROM messages WHERE chat = ?1 AND id = ?2)),
-             unread = MIN(unread, (SELECT COUNT(*) FROM messages m
-                 JOIN messages boundary ON boundary.chat = m.chat AND boundary.id = ?2
-                 WHERE m.chat = ?1 AND m.from_me = 0
-                 AND (m.timestamp > boundary.timestamp
-                      OR (m.timestamp = boundary.timestamp AND m.rowid > boundary.rowid))))
-             WHERE id = ?1 AND EXISTS(SELECT 1 FROM messages WHERE chat = ?1 AND id = ?2)",
-            params![chat, message],
-        )?;
-        Ok(())
-    }
-
-    pub fn read_through(&self, id: &str) -> Result<Option<i64>> {
-        self.connection
-            .query_row(
-                "SELECT read_through FROM chats WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map(Option::flatten)
-    }
-
-    pub fn queue_read_sync(&self, id: &str) -> Result<()> {
-        self.connection.execute(
-            "UPDATE chats SET pending_read = read_through WHERE id = ?1",
-            params![id],
-        )?;
-        Ok(())
-    }
-
-    pub fn pending_reads(&self) -> Result<Vec<(String, i64)>> {
-        self.connection
-            .prepare("SELECT id, pending_read FROM chats WHERE pending_read IS NOT NULL")?
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect()
-    }
-
-    pub fn finish_read_sync(&self, id: &str, through: i64) -> Result<()> {
-        let id = &*self.resolve_chat(id)?;
-        self.connection.execute(
-            "UPDATE chats SET pending_read = NULL WHERE id = ?1 AND pending_read <= ?2",
-            params![id, through],
-        )?;
-        Ok(())
-    }
-
-    /// The chat holding an incoming message, when exactly one chat has that id.
-    /// Receipts can name a peer by a privacy id that is not mapped yet.
-    pub fn incoming_chat_of(&self, id: &str) -> Result<Option<String>> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT chat FROM messages WHERE id = ?1 AND from_me = 0 LIMIT 2")?;
-        let chats = statement
-            .query_map(params![id], |row| row.get(0))?
-            .collect::<Result<Vec<String>>>()?;
-        Ok(match chats.as_slice() {
-            [chat] => Some(chat.clone()),
-            _ => None,
-        })
-    }
-
-    pub fn history_unread(&self, id: &str, unread: u32) -> Result<u32> {
-        let Some(through) = self.read_through(id)? else {
-            return Ok(unread);
-        };
-        let remaining: u32 = self.connection.query_row(
-            "SELECT COUNT(*) FROM messages WHERE chat = ?1 AND from_me = 0 AND timestamp > ?2",
-            params![id, through],
-            |row| row.get(0),
-        )?;
-        Ok(unread.min(remaining))
-    }
-
-    pub fn set_unread(&self, id: &str, unread: u32) -> Result<()> {
-        self.connection.execute(
-            "UPDATE chats SET unread = ?2 WHERE id = ?1",
-            params![id, unread],
-        )?;
-        Ok(())
-    }
-
     pub fn chats(&self) -> Result<Vec<Chat>> {
         let mut statement = self.connection.prepare_cached(&format!(
             "SELECT {CHAT_COLUMNS} {CHAT_JOIN} ORDER BY c.last_activity DESC"
@@ -698,24 +785,14 @@ impl Archive {
             .optional()
     }
 
-    pub fn bump_unread(&self, id: &str) -> Result<()> {
-        self.connection.execute(
-            "UPDATE chats SET unread = unread + 1 WHERE id = ?1",
-            params![id],
-        )?;
-        Ok(())
-    }
-
-    pub fn unread_incoming(&self, chat: &str, limit: u32) -> Result<Vec<(String, String)>> {
-        let mut statement = self.connection.prepare(
-            "SELECT id, sender FROM messages WHERE chat = ?1 AND from_me = 0
-             AND timestamp >= COALESCE((SELECT read_through FROM chats WHERE id = ?1), -1)
-             ORDER BY timestamp DESC, rowid DESC LIMIT ?2",
-        )?;
-        let rows = statement.query_map(params![chat, i64::from(limit)], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?;
-        rows.collect()
+    /// Name and stored kind for one chat, without the last-message join
+    /// `chat` pays for. Enough for callers that only check existence.
+    pub fn chat_name_kind(&self, id: &str) -> Result<Option<(String, String)>> {
+        self.connection
+            .query_row("SELECT name, kind FROM chats WHERE id = ?1", [id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()
     }
 
     pub fn has_message(&self, chat: &str, id: &str) -> Result<bool> {
@@ -831,17 +908,25 @@ impl Archive {
         let reactions = merged_reactions(message, existing.as_ref().map(|row| &*row.reactions));
         let mut content =
             keep_answer(existing.as_ref().map(|row| &*row.content), &message.content).into_owned();
+        keep_channel_poll_state(
+            existing.as_ref().map(|row| &*row.content),
+            &mut content,
+            &message.chat,
+        );
         let mut edited = message.edited;
         let mut mentions = serde_json::to_string(&message.mentions).unwrap_or_default();
         if let Some(existing) = existing
             && let Ok(existing_content) = serde_json::from_str::<Content>(&existing.content)
         {
             let same_raw = existing.same_raw;
-            if same_raw
+            let stale_body = !matches!(&content, Content::Revoked)
                 && (matches!(&existing_content, Content::Revoked)
-                    || existing.edited && !message.edited)
-                && !matches!(&content, Content::Revoked)
-            {
+                    || existing.edited && !message.edited);
+            if stale_body && crate::model::is_channel_id(&message.chat) {
+                // A delayed channel page can carry the original attachment keys too.
+                return Ok(true);
+            }
+            if same_raw && stale_body {
                 content = existing_content;
                 edited = existing.edited;
                 mentions = existing.mentions;
@@ -934,6 +1019,39 @@ impl Archive {
         Ok(messages)
     }
 
+    pub(crate) fn visible_messages(
+        &self,
+        chat: &str,
+        before: Option<(i64, &str)>,
+        limit: usize,
+    ) -> Result<Vec<Message>> {
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT {MESSAGE_COLUMNS}
+             FROM messages
+             WHERE chat = ?1 AND (kept != 0 OR expires_at IS NULL OR expires_at > unixepoch())
+             AND (timestamp < ?2 OR (timestamp = ?2 AND rowid <
+                 (SELECT rowid FROM messages WHERE chat = ?1 AND id = ?3)))
+             AND (hd_image_parent IS NULL OR NOT EXISTS (
+                 SELECT 1 FROM messages parent
+                 WHERE parent.chat = messages.chat AND parent.id = messages.hd_image_parent
+                   AND parent.sender = messages.sender AND parent.from_me = messages.from_me
+                   AND parent.kind IN ('image', 'revoked')
+                   AND parent.hd_image_parent IS NULL
+                   AND ABS(parent.timestamp - messages.timestamp) <= 120
+             ))
+             ORDER BY timestamp DESC, rowid DESC
+             LIMIT ?4"
+        ))?;
+        let (before_time, before_id) = before.unwrap_or((i64::MAX, ""));
+        let rows = statement
+            .query_map(params![chat, before_time, before_id, limit as i64], |row| {
+                row::message_from_row(chat, row)
+            })?;
+        let mut messages: Vec<Message> = rows.collect::<Result<_>>()?;
+        messages.reverse();
+        Ok(messages)
+    }
+
     /// Returns messages from `from` through `before`, ascending and limited.
     pub fn messages_range(
         &self,
@@ -948,6 +1066,14 @@ impl Archive {
              WHERE chat = ?1 AND (kept != 0 OR expires_at IS NULL OR expires_at > unixepoch())
              AND timestamp >= ?2 AND (timestamp < ?3 OR (timestamp = ?3 AND rowid <
                  (SELECT rowid FROM messages WHERE chat = ?1 AND id = ?4)))
+             AND (hd_image_parent IS NULL OR NOT EXISTS (
+                 SELECT 1 FROM messages parent
+                 WHERE parent.chat = messages.chat AND parent.id = messages.hd_image_parent
+                   AND parent.sender = messages.sender AND parent.from_me = messages.from_me
+                   AND parent.kind IN ('image', 'revoked')
+                   AND parent.hd_image_parent IS NULL
+                   AND ABS(parent.timestamp - messages.timestamp) <= 120
+             ))
              ORDER BY timestamp ASC, rowid ASC
              LIMIT ?5"
         ))?;
@@ -1051,129 +1177,6 @@ impl Archive {
             |row| row.get(0),
         )?;
         rows.collect()
-    }
-
-    /// Up to `limit` rows with a raw protobuf after `rowid`, in rowid order, so
-    /// a re-derive pass can resume where it stopped.
-    pub fn derived_sources(&self, after: i64, limit: usize) -> Result<Vec<DerivedSource>> {
-        let mut statement = self.connection.prepare_cached(
-            "SELECT rowid, chat, id, raw, content, edited, mentions, thumbnail, forwarded FROM messages
-             WHERE raw IS NOT NULL AND rowid > ?1 ORDER BY rowid LIMIT ?2",
-        )?;
-        let rows = statement.query_map(params![after, limit as i64], |row| {
-            let content_json: String = row.get(4)?;
-            let mentions_json: String = row.get(6)?;
-            Ok(DerivedSource {
-                rowid: row.get(0)?,
-                chat: row.get(1)?,
-                id: row.get(2)?,
-                raw: row.get(3)?,
-                content: row::content_from_json(&content_json),
-                content_json,
-                edited: row.get(5)?,
-                mentions: serde_json::from_str(&mentions_json).unwrap_or_default(),
-                mentions_json,
-                thumbnail: row.get(7)?,
-                forwarded: row.get(8)?,
-            })
-        })?;
-        rows.collect()
-    }
-
-    pub(crate) fn backfill_expiry(&self, source: &DerivedSource, seconds: u32) -> Result<bool> {
-        Ok(self.connection.execute(
-            "UPDATE messages SET expires_at = timestamp + ?3, kept = COALESCE(
-                 (SELECT kept FROM message_keeps WHERE chat = messages.chat AND id = messages.id),
-                 kept
-             )
-             WHERE rowid = ?1 AND raw = ?2 AND expires_at IS NULL",
-            params![source.rowid, source.raw, seconds],
-        )? != 0)
-    }
-
-    /// Replaces protobuf-derived fields while preserving local file state.
-    #[cfg(test)]
-    pub fn set_derived(
-        &self,
-        chat: &str,
-        id: &str,
-        content: &Content,
-        mentions: &[crate::model::MentionRef],
-        thumbnail: Option<&[u8]>,
-        forwarded: bool,
-    ) -> Result<()> {
-        self.write_derived((chat, id), None, content, mentions, thumbnail, forwarded)?;
-        Ok(())
-    }
-
-    /// Replaces the fields derived from `source.raw` only if the row still
-    /// holds the raw body, content and edit flag read into `source`. Returns
-    /// false when a newer write changed the row since, which then stands.
-    /// The worker reads and writes a row without yielding in between, so this
-    /// is defence in depth: it keeps holding if that ever stops being true.
-    pub fn set_derived_if_unchanged(
-        &self,
-        source: &DerivedSource,
-        content: &Content,
-        mentions: &[crate::model::MentionRef],
-        thumbnail: Option<&[u8]>,
-        forwarded: bool,
-    ) -> Result<bool> {
-        self.write_derived(
-            (&source.chat, &source.id),
-            Some(source),
-            content,
-            mentions,
-            thumbnail,
-            forwarded,
-        )
-    }
-
-    fn write_derived(
-        &self,
-        (chat, id): (&str, &str),
-        source: Option<&DerivedSource>,
-        content: &Content,
-        mentions: &[crate::model::MentionRef],
-        thumbnail: Option<&[u8]>,
-        forwarded: bool,
-    ) -> Result<bool> {
-        let stored = if needs_stored_answer(content) {
-            match source {
-                Some(source) => Some(source.content_json.clone()),
-                None => self
-                    .connection
-                    .prepare_cached("SELECT content FROM messages WHERE chat = ?1 AND id = ?2")?
-                    .query_row(params![chat, id], |row| row.get::<_, String>(0))
-                    .optional()?,
-            }
-        } else {
-            None
-        };
-        let content = keep_answer(stored.as_deref(), content);
-        let changed = self.connection.prepare_cached(
-            "UPDATE messages SET content = ?3, mentions = ?4, thumbnail = COALESCE(?5, thumbnail), forwarded = ?6
-             WHERE chat = ?1 AND id = ?2
-                AND (?7 = 0 OR (rowid = ?11 AND raw IS ?8 AND content IS ?9 AND edited IS ?10
-                    AND mentions IS ?12 AND thumbnail IS ?13 AND forwarded IS ?14))
-                AND (content IS NOT ?3 OR mentions IS NOT ?4 OR thumbnail IS NOT COALESCE(?5, thumbnail) OR forwarded IS NOT ?6)")?
-            .execute(params![
-                chat,
-                id,
-                serde_json::to_string(&content).unwrap_or_default(),
-                serde_json::to_string(mentions).unwrap_or_default(),
-                thumbnail,
-                forwarded,
-                source.is_some(),
-                source.map(|source| source.raw.as_slice()),
-                source.map(|source| source.content_json.as_str()),
-                source.map(|source| source.edited),
-                source.map(|source| source.rowid),
-                source.map(|source| source.mentions_json.as_str()),
-                source.and_then(|source| source.thumbnail.as_deref()),
-                source.map(|source| source.forwarded),
-            ])?;
-        Ok(changed > 0)
     }
 
     pub fn delete_message(&self, chat: &str, id: &str) -> Result<bool> {
@@ -1346,6 +1349,7 @@ impl Archive {
                 sender: sender.to_owned(),
                 from_me,
                 emoji: emoji.to_owned(),
+                count: None,
             });
         }
         self.connection.execute(
@@ -1366,7 +1370,7 @@ impl Archive {
         let clear = (|| {
             let transaction = self.connection.unchecked_transaction()?;
             transaction.execute_batch(
-                "DELETE FROM remote_deletions; DELETE FROM expiry_media_cleanup; DELETE FROM message_keeps; DELETE FROM poll_history; DELETE FROM poll_votes; DELETE FROM polls; DELETE FROM group_receipts; DELETE FROM messages; DELETE FROM chats; DELETE FROM contacts; DELETE FROM meta WHERE key <> 'logout_cleanup_required'; DELETE FROM lids; DELETE FROM stickers;",
+                "DELETE FROM remote_deletions; DELETE FROM expiry_media_cleanup; DELETE FROM message_keeps; DELETE FROM poll_history; DELETE FROM poll_votes; DELETE FROM polls; DELETE FROM group_receipts; DELETE FROM messages; DELETE FROM chats; DELETE FROM contacts; DELETE FROM address_book; DELETE FROM meta WHERE key <> 'logout_cleanup_required'; DELETE FROM lids; DELETE FROM stickers;",
             )?;
             transaction.commit()
         })();
@@ -1405,6 +1409,7 @@ mod sticker_tests {
                     view_once: false,
                 },
                 animated: false,
+                audio: None,
             },
             status: Delivery::None,
             delivered_at: None,
@@ -1431,7 +1436,7 @@ mod sticker_tests {
         archive
             .upsert_phone_sticker("aa", b"one", 50, 0.9)
             .expect("stored");
-        let list = archive.phone_stickers().expect("lists");
+        let list = archive.phone_stickers(10).expect("lists");
         assert_eq!(
             list.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>(),
             ["bb", "aa"]
@@ -1441,8 +1446,81 @@ mod sticker_tests {
         archive
             .set_sticker_path("aa", Path::new("/tmp/aa.webp"))
             .expect("filed");
-        let list = archive.phone_stickers().expect("lists");
+        let list = archive.phone_stickers(10).expect("lists");
         assert_eq!(list[1].path.as_deref(), Some(Path::new("/tmp/aa.webp")));
+    }
+
+    #[test]
+    fn favorite_time_never_prevents_removing_an_older_recent_sticker() {
+        let archive = Archive::in_memory().unwrap();
+        for favorite_first in [false, true] {
+            let hash = favorite_first.to_string();
+            if favorite_first {
+                archive
+                    .set_phone_sticker_favorite(&hash, b"meta", 100, true)
+                    .unwrap();
+            }
+            archive
+                .upsert_phone_sticker(&hash, b"meta", 90, 1.0)
+                .unwrap();
+            if !favorite_first {
+                archive
+                    .set_phone_sticker_favorite(&hash, b"meta", 100, true)
+                    .unwrap();
+            }
+            archive
+                .remove_recent_phone_sticker(&hash, Some(90))
+                .unwrap();
+        }
+        let listed = archive.phone_stickers(10).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(|s| s.favorite && !s.recent));
+    }
+
+    #[test]
+    fn phone_sticker_favorite_and_recent_flags_are_independent() {
+        let archive = Archive::in_memory().expect("opens");
+        archive
+            .set_phone_sticker_favorite("fav", b"meta", 100, true)
+            .expect("stored");
+        archive
+            .upsert_phone_sticker("both", b"meta", 90, 1.0)
+            .expect("stored");
+        archive
+            .set_phone_sticker_favorite("both", b"meta", 80, true)
+            .expect("stored");
+        let list = archive.phone_stickers(10).expect("lists");
+        let flags: Vec<(&str, bool, bool)> = list
+            .iter()
+            .map(|s| (s.hash.as_str(), s.recent, s.favorite))
+            .collect();
+        assert_eq!(flags, [("fav", false, true), ("both", true, true)]);
+
+        // A removal older than the entry keeps it; at its time it drops.
+        archive
+            .remove_recent_phone_sticker("both", Some(50))
+            .expect("removed");
+        assert_eq!(archive.phone_stickers(10).expect("lists").len(), 2);
+        archive
+            .remove_recent_phone_sticker("both", Some(90))
+            .expect("removed");
+        let list = archive.phone_stickers(10).expect("lists");
+        assert_eq!(
+            list.iter()
+                .map(|s| (s.hash.as_str(), s.recent, s.favorite))
+                .collect::<Vec<_>>(),
+            [("fav", false, true), ("both", false, true)]
+        );
+
+        // Unfavoriting a non-recent sticker drops it from the list entirely.
+        archive
+            .set_phone_sticker_favorite("fav", b"meta", 100, false)
+            .expect("stored");
+        let list = archive.phone_stickers(10).expect("lists");
+        assert_eq!(
+            list.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>(),
+            ["both"]
+        );
     }
 
     #[test]
@@ -1509,6 +1587,46 @@ mod sticker_tests {
         std::fs::remove_file(&file).ok();
         std::fs::remove_file(&received).ok();
         assert_eq!(recent.len(), 1);
+    }
+
+    #[test]
+    fn recent_stickers_apply_limit_after_filtering_missing_files() {
+        let dir = std::env::temp_dir();
+        let older = dir.join(format!("zaptide-recent-older-{}.webp", std::process::id()));
+        let newer = dir.join(format!("zaptide-recent-newer-{}.webp", std::process::id()));
+        let missing = dir.join(format!(
+            "zaptide-recent-missing-{}.webp",
+            std::process::id()
+        ));
+        std::fs::write(&older, b"older").expect("file");
+        std::fs::write(&newer, b"newer").expect("file");
+        let _ = std::fs::remove_file(&missing);
+        let archive = Archive::in_memory().expect("opens");
+        archive.ensure_chat("a@s.whatsapp.net", "A").expect("chat");
+        for (id, timestamp, path) in [("s1", 10, &older), ("s2", 20, &newer), ("s3", 30, &missing)]
+        {
+            archive
+                .insert_message(
+                    &sticker(
+                        "a@s.whatsapp.net",
+                        id,
+                        timestamp,
+                        Some(path.to_str().expect("utf-8")),
+                    ),
+                    Some(b"raw"),
+                )
+                .expect("inserted");
+        }
+        let recent = archive.recent_stickers(2).expect("lists");
+        std::fs::remove_file(&older).ok();
+        std::fs::remove_file(&newer).ok();
+        assert_eq!(
+            recent
+                .iter()
+                .map(|sticker| &sticker.path)
+                .collect::<Vec<_>>(),
+            vec![&newer, &older]
+        );
     }
 }
 
@@ -1592,6 +1710,7 @@ mod media_path_tests {
         sticker.content = Content::Sticker {
             media,
             animated: false,
+            audio: None,
         };
         filed(&archive, sticker, Some(b"raw"));
 

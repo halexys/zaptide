@@ -15,6 +15,8 @@ mod adapters;
 mod freedesktop;
 #[cfg(target_os = "linux")]
 mod portal;
+#[cfg(target_os = "linux")]
+mod queue;
 
 const OPEN_CHAT_ACTION: &str = "open-chat";
 const CALL_ANSWER_ACTION: &str = "call-answer";
@@ -230,7 +232,7 @@ impl NativeNotifications {
     ) -> Result<(), getrandom::Error> {
         use gtk::gio::prelude::*;
 
-        // Unit/Xvfb harnesses may construct a GTK application without a session
+        // Headless test harnesses may construct a GTK application without a session
         // bus. Real desktop notification activation requires registration.
         if !self.application.is_registered() {
             return Ok(());

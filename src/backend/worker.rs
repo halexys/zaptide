@@ -12,10 +12,10 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use whatsapp_rust::download::MediaType;
+use whatsapp_rust::features::PresencePolicy;
 use whatsapp_rust::features::message_edit::{
     SecretEncKind, decrypt_secret_encrypted_with_fallback, extract_secret_encrypted,
 };
-use whatsapp_rust::features::{PresencePolicy, ProfilePictureLookup};
 use whatsapp_rust::media::{
     AudioOptions, DocumentOptions, ImageOptions, VideoOptions, audio_message, document_message,
     image_message, video_message,
@@ -38,6 +38,8 @@ use whatsapp_rust::waproto::protobuf::Message as _;
 use whatsapp_rust::{MediaRetryResult, MediaReuploadRequest};
 
 mod answers;
+#[cfg(test)]
+mod archived_tests;
 mod avatars;
 mod calls;
 mod commands;
@@ -52,10 +54,15 @@ mod groups;
 mod history;
 mod identity;
 mod ingest;
+mod link_phone;
+mod list_allocation;
 mod maintenance;
+mod media_cache;
 mod newsletters;
+pub(crate) use newsletters::extract_channel_invite_code;
 mod older;
 mod outbound;
+mod outgoing_messages;
 mod pins;
 mod poll_history;
 mod polls;
@@ -70,32 +77,42 @@ mod retention;
 mod revoke;
 mod session;
 mod stars;
+mod status;
+mod status_audience;
+mod status_download;
 mod stickers;
 mod system;
 mod transport;
+#[cfg(test)]
+use avatars::{
+    AVATAR_FRESH, AVATAR_SPREAD, FetchedPicture, KnownPicture, PictureSource, avatar_is_fresh,
+    avatar_spread, fetch_picture, keep_session_cache_file, write_avatar_cache,
+};
 use stars::STARRED_LIMIT;
+#[cfg(test)]
+use whatsapp_rust::features::ProfilePictureLookup;
 
 #[cfg(test)]
 use history::ParsedHistory;
 #[cfg(test)]
 use history::parse_conversation;
 use history::{HistoryReaction, HistoryReactionBody};
-use outbound::{
-    PastedImageRequest, StagedDownload, download_staging_path, media_path,
-    stream_session_cache_file,
-};
+use media_cache::{StagedDownload, download_staging_path, media_path, stream_session_cache_file};
+use outbound::{FileSendRequest, PastedImageRequest};
 #[cfg(test)]
 use outbound::{THUMBNAIL_SIDE, consume_attachment_reply, encode_jpeg, thumbnail_jpeg};
 use protocol::{base_message, classify};
+use status::StatusStore;
 
 use super::{
-    Command, Completion, Done, DownloadFailure, Event, LinkStatus, PageKey, Wake,
-    read_sync::ReadSync,
+    Command, Completion, Done, DownloadFailure, Event, LinkPhoneStatus, LinkStatus,
+    ListRefreshOutcome, PageKey, StatusOp, Wake, read_sync::ReadSync,
 };
 use crate::archive::Archive;
 use crate::link_preview;
 
 const PAGE: usize = 60;
+const LOCAL_LINK_PREVIEWS: &str = "link_previews_locally_set";
 use crate::model::{
     Chat, ChatId, ChatKind, Contact, Content, Delivery, LinkPreview, Media, MentionRef, Message,
     Quoted, Reaction,
@@ -108,14 +125,8 @@ const SYNC_QUIET: Duration = Duration::from_secs(20);
 fn emit_after_history_chunk(on_demand: bool, failed: bool, progress: Option<u32>) -> bool {
     on_demand || failed || progress.is_some_and(|progress| progress >= 100)
 }
-/// Profile-picture cache lifetime.
-const AVATAR_FRESH: Duration = Duration::from_secs(24 * 60 * 60);
-/// Part of that lifetime given up per contact, so pictures fetched together
-/// after linking go stale over half a day instead of all at once.
-const AVATAR_SPREAD: Duration = Duration::from_secs(12 * 60 * 60);
 /// Profile-picture lookups and downloads in flight at once.
 const AVATAR_FETCHES: usize = 4;
-const AVATAR_TIMEOUT: Duration = Duration::from_secs(20);
 /// Phone history-request timeout.
 const PHONE_PATIENCE: Duration = Duration::from_secs(30);
 /// Phone history-request batch size.
@@ -130,8 +141,15 @@ const ON_DEMAND: i32 = 6;
 const MAX_EARLY_HISTORY_IDS: usize = 16;
 /// Sticker download batch size for the picker.
 const STICKER_FETCH_LIMIT: usize = 40;
+/// Phone stickers listed for the picker. Recent and starred listings below
+/// are separate workloads with their own limits.
+const PHONE_STICKER_LIMIT: usize = 500;
+/// Own stickers listed as recent in the picker.
+const RECENT_STICKER_LIMIT: usize = 500;
+/// Starred stickers listed in the picker.
+const STARRED_STICKER_LIMIT: usize = 500;
 /// Bump to re-derive stored rows after `classify` or `thumbnail_of` change.
-const DERIVED_VERSION: &str = "10";
+const DERIVED_VERSION: &str = "12";
 /// Rows visited per maintenance step; bounds how long a queued event waits.
 const MAINTENANCE_BATCH: usize = 256;
 /// Turns handled while maintenance waits before one step runs regardless,
@@ -465,254 +483,6 @@ async fn write_session_cache_file(
     Ok(path.to_owned())
 }
 
-/// One agent for every profile-picture download, so connections to the
-/// picture servers are reused and a stalled server cannot hold a thread.
-static AVATAR_AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(AVATAR_TIMEOUT))
-        .build()
-        .new_agent()
-});
-
-fn avatar_spread(id: &str) -> Duration {
-    // FNV-1a: stable across runs and builds, unlike the std hasher.
-    let hash = id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-    });
-    Duration::from_secs(hash % AVATAR_SPREAD.as_secs())
-}
-
-fn avatar_is_fresh(id: &str, age: Duration) -> bool {
-    age < AVATAR_FRESH - avatar_spread(id)
-}
-
-/// The picture a cached avatar file came from, and the query that found it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct KnownPicture {
-    jid: String,
-    preview: bool,
-    id: String,
-}
-
-impl KnownPicture {
-    fn sidecar(path: &Path) -> PathBuf {
-        let mut sidecar = path.as_os_str().to_owned();
-        sidecar.push(".id");
-        PathBuf::from(sidecar)
-    }
-
-    fn read(path: &Path) -> Option<Self> {
-        let text = std::fs::read_to_string(Self::sidecar(path)).ok()?;
-        let mut lines = text.lines();
-        let jid = lines.next()?.to_owned();
-        let preview = match lines.next()? {
-            "preview" => true,
-            "image" => false,
-            _ => return None,
-        };
-        let id = lines.next().filter(|id| !id.is_empty())?.to_owned();
-        Some(Self { jid, preview, id })
-    }
-
-    fn encode(&self) -> String {
-        let kind = if self.preview { "preview" } else { "image" };
-        format!("{}\n{kind}\n{}\n", self.jid, self.id)
-    }
-}
-
-enum FetchedPicture {
-    Missing,
-    /// The server confirmed the cached file is still the current picture.
-    Unchanged,
-    Downloaded {
-        bytes: Vec<u8>,
-        picture: Option<KnownPicture>,
-    },
-}
-
-/// The network side of a profile-picture fetch, separate so tests can stand
-/// in for WhatsApp and the picture servers.
-trait PictureSource: Send + Sync + 'static {
-    fn lookup(
-        &self,
-        jid: &Jid,
-        preview: bool,
-        existing_id: Option<&str>,
-    ) -> impl Future<Output = Result<ProfilePictureLookup, String>> + Send;
-
-    fn download(&self, url: String) -> impl Future<Output = Result<Vec<u8>, String>> + Send;
-}
-
-struct ClientPictures(Arc<Client>);
-
-impl PictureSource for ClientPictures {
-    async fn lookup(
-        &self,
-        jid: &Jid,
-        preview: bool,
-        existing_id: Option<&str>,
-    ) -> Result<ProfilePictureLookup, String> {
-        use whatsapp_rust::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
-        let target = if jid.is_group() {
-            ProfilePictureTarget::Group(jid)
-        } else {
-            ProfilePictureTarget::Contact(jid)
-        };
-        let size = if preview {
-            ProfilePictureType::Preview
-        } else {
-            ProfilePictureType::Full
-        };
-        let request = ProfilePictureRequest::new(target, size)
-            .existing_id(existing_id)
-            .timeout(Some(AVATAR_TIMEOUT));
-        // A rate limit now arrives as an error, which counts as a failed
-        // lookup like any other.
-        self.0
-            .pictures()
-            .lookup(request)
-            .await
-            .map_err(|error| error.to_string())
-    }
-
-    async fn download(&self, url: String) -> Result<Vec<u8>, String> {
-        tokio::task::spawn_blocking(move || {
-            AVATAR_AGENT
-                .get(&url)
-                .call()
-                .and_then(|mut response| response.body_mut().read_to_vec())
-                .map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(|error| error.to_string())?
-    }
-}
-
-/// Looks the picture up for each candidate id, the requested size first,
-/// and downloads it. Separate permits for background avatars and interactive
-/// previews prevent the chat list from delaying a requested preview.
-async fn fetch_picture(
-    source: &impl PictureSource,
-    permits: &tokio::sync::Semaphore,
-    still_wanted: impl Fn() -> bool,
-    candidates: &[Jid],
-    full: bool,
-    known: Option<&KnownPicture>,
-) -> Result<FetchedPicture, String> {
-    let _permit = permits.acquire().await.map_err(|error| error.to_string())?;
-    // A logout or picture update while queued makes the answer useless.
-    if !still_wanted() {
-        return Err("The profile-picture request is no longer current".to_owned());
-    }
-    let mut failed = false;
-    for jid in candidates {
-        let jid_text = jid.to_string();
-        for preview in [!full, false] {
-            let existing = known
-                .filter(|known| known.jid == jid_text && known.preview == preview)
-                .map(|known| known.id.as_str());
-            match source.lookup(jid, preview, existing).await {
-                Ok(ProfilePictureLookup::Found(picture)) => {
-                    let bytes = source.download(picture.url).await?;
-                    let picture = (!picture.id.is_empty()).then_some(KnownPicture {
-                        jid: jid_text,
-                        preview,
-                        id: picture.id,
-                    });
-                    return Ok(FetchedPicture::Downloaded { bytes, picture });
-                }
-                // wacore reads an empty reply to a lookup with an id as
-                // unchanged; a removed picture still arrives as PictureUpdate.
-                Ok(ProfilePictureLookup::Unchanged) if existing.is_some() => {
-                    return Ok(FetchedPicture::Unchanged);
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    log::debug!("picture lookup failed: {error}");
-                    failed = true;
-                }
-            }
-        }
-    }
-    if failed {
-        Err("lookup failed".to_owned())
-    } else {
-        Ok(FetchedPicture::Missing)
-    }
-}
-
-/// Writes a downloaded picture and the id it came with, in one locked step
-/// checked against logout and picture updates. The old id goes first, so a
-/// failed write can only cost a download later, never keep an old picture.
-async fn write_avatar_cache(
-    path: &Path,
-    bytes: &[u8],
-    picture: Option<&KnownPicture>,
-    generation: u64,
-    current_generation: &AtomicU64,
-    request_generation: (u64, &AtomicU64),
-    cache_lock: &tokio::sync::Mutex<()>,
-) -> Result<PathBuf, String> {
-    let _guard = cache_lock.lock().await;
-    let (expected, current) = request_generation;
-    let active = || {
-        current_generation.load(Ordering::Acquire) == generation
-            && current.load(Ordering::Acquire) == expected
-    };
-    let stale = || "The linked account or picture changed during the download".to_owned();
-    if !active() {
-        return Err(stale());
-    }
-    let parent = path
-        .parent()
-        .ok_or_else(|| "Profile-picture cache path is invalid".to_owned())?;
-    let sidecar = KnownPicture::sidecar(path);
-    tokio::fs::create_dir_all(parent)
-        .await
-        .map_err(|error| error.to_string())?;
-    match tokio::fs::remove_file(&sidecar).await {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            return Err(error.to_string());
-        }
-        _ => {}
-    }
-    tokio::fs::write(path, bytes)
-        .await
-        .map_err(|error| error.to_string())?;
-    if let Some(picture) = picture {
-        let _ = tokio::fs::write(&sidecar, picture.encode()).await;
-    }
-    if !active() {
-        let _ = tokio::fs::remove_file(path).await;
-        let _ = tokio::fs::remove_file(&sidecar).await;
-        return Err(stale());
-    }
-    Ok(path.to_owned())
-}
-
-/// Marks a cached picture the server confirmed as fresh again.
-async fn keep_session_cache_file(
-    path: &Path,
-    generation: u64,
-    current_generation: &AtomicU64,
-    request_generation: (u64, &AtomicU64),
-    cache_lock: &tokio::sync::Mutex<()>,
-) -> Result<PathBuf, String> {
-    let _guard = cache_lock.lock().await;
-    let (expected, current) = request_generation;
-    if current_generation.load(Ordering::Acquire) != generation
-        || current.load(Ordering::Acquire) != expected
-    {
-        return Err("The linked account changed during the lookup".to_owned());
-    }
-    std::fs::File::options()
-        .write(true)
-        .open(path)
-        .and_then(|file| file.set_modified(std::time::SystemTime::now()))
-        .map_err(|error| error.to_string())?;
-    Ok(path.to_owned())
-}
-
 pub async fn run(
     dirs: AppDirs,
     events: std::sync::mpsc::Sender<Event>,
@@ -802,12 +572,7 @@ pub async fn run(
     let mut tick = tokio::time::interval(Duration::from_secs(5));
 
     while worker.turn(&mut inbox, &mut tick).await {}
-    worker.drain_shutdown_events().await;
-    if !worker.deferred_incoming.is_empty() {
-        log::warn!("incoming messages awaiting archive recovery need history replay after restart");
-    }
-    worker.end_call_for_shutdown().await;
-    let _ = worker.stop_bot().await;
+    worker.finish_shutdown().await;
 }
 
 /// Delivers SDK events to a fixture worker as `whatsapp-rust` would after it
@@ -848,6 +613,39 @@ impl ListFixture {
             },
             events,
         )
+    }
+}
+
+#[cfg(test)]
+pub(super) async fn run_shared_link_fixture(
+    dirs: AppDirs,
+    path: std::path::PathBuf,
+    events: std::sync::mpsc::Sender<Event>,
+    commands: mpsc::UnboundedSender<Command>,
+    mut inbox: mpsc::UnboundedReceiver<Command>,
+    waker: Arc<dyn Wake>,
+    chats: Vec<Chat>,
+) {
+    let archive = Archive::open_encrypted_for_test(&path, &[42; 32]).unwrap();
+    let (wa_sender, wa_events) = mpsc::unbounded_channel();
+    let mut worker = Worker::new(WorkerParts {
+        dirs,
+        events,
+        commands,
+        waker,
+        archive,
+        wa_sender,
+        wa_events,
+    });
+    worker.privacy.privacy_ready = true;
+    worker.privacy.privacy_confirmed = true;
+    worker.set_status(LinkStatus::Connected);
+    worker.emit(Event::Chats(chats));
+    while let Some(command) = inbox.recv().await {
+        if matches!(command, Command::Shutdown) {
+            break;
+        }
+        worker.handle_command(command).await;
     }
 }
 
@@ -921,6 +719,14 @@ struct Relocation {
     after: i64,
     moved: usize,
     forgotten: usize,
+    scanned: usize,
+    started: Option<Instant>,
+}
+
+#[derive(Default)]
+struct DeferredSnapshots {
+    chats: HashSet<String>,
+    statuses: bool,
 }
 
 enum RuntimeEvent {
@@ -929,6 +735,10 @@ enum RuntimeEvent {
         generation: u64,
         locks: bool,
         complete: bool,
+    },
+    AddressBookRecovered {
+        generation: u64,
+        synced: bool,
     },
 }
 
@@ -984,7 +794,7 @@ struct PendingRevoke {
 #[derive(Clone, Debug, PartialEq)]
 enum WithheldPage {
     /// `Command::LoadChat`.
-    Page(ChatId, Option<super::PageKey>, u64),
+    Page(ChatId, Option<super::PageKey>, Option<u64>),
     /// `Command::LoadUntil`.
     Until(ChatId, String, super::PageKey),
 }
@@ -1016,7 +826,12 @@ struct Identity {
     me_about: Option<String>,
     /// Privacy-id user part to phone-number user part.
     lid_to_pn: HashMap<String, String>,
+    /// Phone-number user part to privacy-id user part, kept in step with
+    /// `lid_to_pn` so known identities never need an SDK backend lookup.
+    pn_to_lid: HashMap<String, String>,
     contacts: HashMap<String, Contact>,
+    /// Ids the account saved as contacts.
+    address_book: HashSet<String>,
 }
 
 struct GroupInfoQueue {
@@ -1049,7 +864,20 @@ struct WorkerParts {
     wa_events: mpsc::UnboundedReceiver<RuntimeEvent>,
 }
 
+#[derive(Clone, Copy)]
+struct ArchiveSend {
+    intended: bool,
+    pending: Option<bool>,
+    sequence: i64,
+    local: bool,
+    invalidated: bool,
+}
+
 struct Worker {
+    archived_sends: HashMap<ChatId, ArchiveSend>,
+    deferred_archived: Option<HashMap<ChatId, bool>>,
+    #[cfg(test)]
+    test_archived_requests: Option<Vec<(ChatId, bool)>>,
     privacy: PrivacyGate,
     read_sync: ReadSync,
     /// Confirmed deletions on their way to the other devices; the archive
@@ -1077,6 +905,7 @@ struct Worker {
     client: Option<Arc<Client>>,
     handle: Option<BotHandle>,
     custom_lists: custom_lists::CustomLists,
+    list_recovery_task: Option<tokio::task::JoinHandle<()>>,
     #[cfg(test)]
     offline_fixture: bool,
     wa_sender: mpsc::UnboundedSender<RuntimeEvent>,
@@ -1097,6 +926,9 @@ struct Worker {
     qr: Option<String>,
     syncing: bool,
     sync_deadline: Option<Instant>,
+    deferred_snapshots: Option<DeferredSnapshots>,
+    /// A full chat list emission requested while snapshots were deferred.
+    full_chats_pending: bool,
     group_info: GroupInfoQueue,
     newsletter_names: HashMap<String, String>,
     newsletter_requested: HashSet<String>,
@@ -1106,6 +938,14 @@ struct Worker {
     newsletter_list_pending: bool,
     newsletter_retry: Vec<(Instant, String)>,
     newsletter_tries: HashMap<String, u32>,
+    newsletter_live_until: HashMap<ChatId, Instant>,
+    channel_subscriptions: HashMap<ChatId, Arc<()>>,
+    newsletter_fetching: HashMap<(ChatId, Option<u64>), newsletters::ChannelRefresh>,
+    newsletter_invite: Option<newsletters::PendingChannelInvite>,
+    newsletter_open_chat: Option<ChatId>,
+    newsletter_history_end: bool,
+    channel_reactions_sending: HashSet<(ChatId, String)>,
+    channel_edits_sending: HashSet<(ChatId, String)>,
     presence_subscribed: HashSet<String>,
     older: OlderRequests,
     /// Deferred profile-picture requests and retry counts.
@@ -1117,6 +957,8 @@ struct Worker {
     /// Active chat-sticker downloads by chat, message id, and raw fingerprint.
     sticker_downloads: HashSet<(ChatId, String, [u8; 32])>,
     stickers_dirty: bool,
+    /// Live status updates by sender, mirrored in the encrypted archive.
+    statuses: StatusStore,
     /// Completed downloads waiting for an archive read, not another network fetch.
     deferred_downloads: Vec<DeferredDownload>,
     /// Correlates selected-file completion events without exposing error details.
@@ -1138,10 +980,12 @@ struct Batch<'a> {
     /// begin and the writes commit one by one as without a batch.
     owned: bool,
     state: Option<BatchState>,
+    archived_sends: Option<HashMap<ChatId, ArchiveSend>>,
 }
 
 struct BatchState {
     lid_to_pn: HashMap<String, String>,
+    pn_to_lid: HashMap<String, String>,
     contacts: Option<HashMap<String, Contact>>,
     pending_revokes: HashMap<(ChatId, String), PendingRevoke>,
 }
@@ -1165,6 +1009,10 @@ impl Drop for Batch<'_> {
         if self.owned {
             self.worker.archive.rollback_batch();
             self.worker.uncommitted().take();
+            self.worker.deferred_archived = None;
+            if let Some(sends) = self.archived_sends.take() {
+                self.worker.archived_sends = sends;
+            }
             self.restore_state();
         }
     }
@@ -1175,6 +1023,7 @@ impl Batch<'_> {
         assert!(self.owned && self.state.is_none());
         self.state = Some(BatchState {
             lid_to_pn: self.worker.identity.lid_to_pn.clone(),
+            pn_to_lid: self.worker.identity.pn_to_lid.clone(),
             contacts: contacts.then(|| self.worker.identity.contacts.clone()),
             pending_revokes: self.worker.pending_revokes.clone(),
         });
@@ -1183,6 +1032,7 @@ impl Batch<'_> {
     fn restore_state(&mut self) {
         if let Some(state) = self.state.take() {
             self.worker.identity.lid_to_pn = state.lid_to_pn;
+            self.worker.identity.pn_to_lid = state.pn_to_lid;
             self.worker.pending_revokes = state.pending_revokes;
             if let Some(contacts) = state.contacts {
                 self.worker.identity.contacts = contacts;
@@ -1198,6 +1048,10 @@ impl Batch<'_> {
         let events = self.worker.uncommitted().take().unwrap_or_default();
         self.owned = false;
         if let Err(error) = committed {
+            self.worker.deferred_archived = None;
+            if let Some(sends) = self.archived_sends.take() {
+                self.worker.archived_sends = sends;
+            }
             self.restore_state();
             log::warn!("could not save a batch of archive changes: {error}");
             self.worker.emit_chats();
@@ -1205,17 +1059,41 @@ impl Batch<'_> {
             return false;
         }
         self.state = None;
+        let deferred = self.worker.deferred_archived.take().unwrap_or_default();
         if !events.is_empty() {
             for event in events {
                 let _ = self.worker.events.send(event);
             }
             self.worker.waker.wake();
         }
+        for (chat, archived) in deferred {
+            match self.worker.archive.archive_intent(&chat) {
+                Ok(Some(intent)) if intent.local && intent.archived == archived => {
+                    self.worker.send_archived(chat, archived);
+                }
+                Ok(_) => {}
+                Err(_) => self.worker.emit(Event::Error(
+                    crate::backend::ARCHIVE_REMOTE_UNCERTAIN.into(),
+                )),
+            }
+        }
         true
     }
 }
 
 impl Worker {
+    async fn finish_shutdown(&mut self) {
+        self.drain_shutdown_events().await;
+        if !self.deferred_incoming.is_empty() {
+            log::warn!(
+                "incoming messages awaiting archive recovery need history replay after restart"
+            );
+        }
+        self.end_call_for_shutdown().await;
+        let _ = self.stop_bot().await;
+        self.wait_for_list_recovery().await;
+    }
+
     fn new(parts: WorkerParts) -> Self {
         let WorkerParts {
             dirs,
@@ -1236,7 +1114,11 @@ impl Worker {
         // state rebuilt from a snapshot; a new link receives it with the first sync.
         let privacy_snapshot =
             !privacy_confirmed && archive.chats().is_ok_and(|chats| !chats.is_empty());
-        Self {
+        let mut worker = Self {
+            archived_sends: HashMap::new(),
+            deferred_archived: None,
+            #[cfg(test)]
+            test_archived_requests: None,
             older: OlderRequests {
                 pending_older: HashMap::new(),
                 next_older_request_id: 0,
@@ -1257,13 +1139,23 @@ impl Worker {
             newsletter_list_pending: false,
             newsletter_retry: Vec::new(),
             newsletter_tries: HashMap::new(),
+            newsletter_live_until: HashMap::new(),
+            channel_subscriptions: HashMap::new(),
+            newsletter_fetching: HashMap::new(),
+            newsletter_invite: None,
+            newsletter_open_chat: None,
+            newsletter_history_end: false,
+            channel_reactions_sending: HashSet::new(),
+            channel_edits_sending: HashSet::new(),
             identity: Identity {
                 me_pn: None,
                 me_lid: None,
                 me_name: None,
                 me_about: None,
                 lid_to_pn: HashMap::new(),
+                pn_to_lid: HashMap::new(),
                 contacts: HashMap::new(),
+                address_book: HashSet::new(),
             },
             privacy: PrivacyGate {
                 privacy_ready: privacy_confirmed,
@@ -1287,6 +1179,7 @@ impl Worker {
             client: None,
             handle: None,
             custom_lists: Default::default(),
+            list_recovery_task: None,
             #[cfg(test)]
             offline_fixture: false,
             wa_sender,
@@ -1303,6 +1196,8 @@ impl Worker {
             archive_cleanup_failed: false,
             qr: None,
             syncing: false,
+            deferred_snapshots: None,
+            full_chats_pending: false,
             sync_deadline: None,
             presence_subscribed: HashSet::new(),
             pending_avatars: HashMap::new(),
@@ -1311,6 +1206,7 @@ impl Worker {
             sticker_fetches: HashSet::new(),
             sticker_downloads: HashSet::new(),
             stickers_dirty: false,
+            statuses: StatusStore::default(),
             deferred_downloads: Vec::new(),
             next_attachment_batch: 0,
             maintenance: None,
@@ -1331,7 +1227,11 @@ impl Worker {
             retention: Default::default(),
             expiry: Default::default(),
             media_dir_override: None,
-        }
+        };
+        // Statuses live in the encrypted archive between sessions because the
+        // server does not deliver an acknowledged update twice.
+        worker.restore_statuses();
+        worker
     }
 
     /// Where new attachments go: the configured folder, as long as it can
@@ -1387,7 +1287,7 @@ impl Worker {
                 self.retry_deferred_incoming();
                 self.retry_deferred_downloads(Instant::now()).await;
                 self.reveal_unconfirmed_after_grace();
-                self.reread_custom_lists_on_tick().await;
+                self.maintain_custom_lists().await;
                 self.refresh_legacy_preferences();
                 self.expire_older_requests();
                 self.retry_avatars();
@@ -1400,6 +1300,7 @@ impl Worker {
                 self.pump_media_retention();
                 self.pump_expiry();
                 self.flush_stickers();
+                self.flush_snapshots();
             }
             // yield_now is pending on its first poll, so anything already
             // queued when this turn starts is handled before the next step.
@@ -1417,6 +1318,9 @@ impl Worker {
                 complete,
             } => {
                 self.preferences_recovered(generation, locks, complete);
+            }
+            RuntimeEvent::AddressBookRecovered { generation, synced } => {
+                self.address_book_recovered(generation, synced);
             }
         }
     }
@@ -1465,6 +1369,8 @@ impl Worker {
             | Event::Media { chat, .. }
             | Event::AttachmentCompleted { chat, .. }
             | Event::MessageDeleted { chat, .. }
+            | Event::HdCopy { chat, .. }
+            | Event::HdArrived { chat, .. }
             | Event::OlderFetched { chat, .. }
             | Event::PollCreated { chat, .. }
             | Event::KeptChanged { chat, .. }
@@ -1487,10 +1393,13 @@ impl Worker {
                     | Event::MessagesUpdated(_)
                     | Event::Incoming { .. }
                     | Event::Contacts(_)
+                    | Event::AddressBook(_)
                     | Event::Typing { .. }
                     | Event::Calls { .. }
                     | Event::Pinned { .. }
                     | Event::KeptChanged { .. }
+                    | Event::HdCopy { .. }
+                    | Event::HdArrived { .. }
             )
         {
             return;
@@ -1533,6 +1442,7 @@ impl Worker {
                 worker: self,
                 owned: false,
                 state: None,
+                archived_sends: None,
             };
         }
         if let Err(error) = self.archive.begin_batch() {
@@ -1542,14 +1452,18 @@ impl Worker {
                 worker: self,
                 owned: false,
                 state: None,
+                archived_sends: None,
             };
         }
         *uncommitted = Some(Vec::new());
         drop(uncommitted);
+        self.deferred_archived = Some(HashMap::new());
+        let archived_sends = Some(self.archived_sends.clone());
         Batch {
             worker: self,
             owned: true,
             state: None,
+            archived_sends,
         }
     }
 
@@ -1569,7 +1483,11 @@ impl Worker {
         });
     }
 
-    fn emit_chats(&self) {
+    fn emit_chats(&mut self) {
+        if self.deferred_snapshots.is_some() {
+            self.full_chats_pending = true;
+            return;
+        }
         match self.archive.chats() {
             Ok(mut chats) => {
                 // Early preference sync can create an empty privacy-id row.
@@ -1588,8 +1506,47 @@ impl Worker {
         }
     }
 
-    fn emit_chat(&self, id: &str) {
-        let id = &*self.canonical_str(id);
+    fn flush_snapshots(&mut self) {
+        let full = std::mem::take(&mut self.full_chats_pending);
+        let Some(pending) = self.deferred_snapshots.take() else {
+            if full {
+                self.emit_chats();
+            }
+            return;
+        };
+        if full {
+            self.emit_chats();
+            if pending.statuses {
+                self.emit_statuses();
+            }
+            return;
+        }
+        if pending.statuses {
+            self.emit_statuses();
+        }
+        if pending.chats.len() >= 50 {
+            log::info!("flushing {} deferred chat updates", pending.chats.len());
+        }
+        // A later message in this batch can join two previously distinct chats.
+        let mut emitted = HashSet::new();
+        for id in pending.chats {
+            let canonical = self.canonical_str(&id);
+            if !emitted.contains(&canonical) {
+                self.emit_chat_snapshot(&canonical);
+                emitted.insert(canonical);
+            }
+        }
+    }
+
+    fn emit_chat(&mut self, id: &str) {
+        if let Some(deferred) = &mut self.deferred_snapshots {
+            deferred.chats.insert(id.to_owned());
+            return;
+        }
+        self.emit_chat_snapshot(&self.canonical_str(id));
+    }
+
+    fn emit_chat_snapshot(&self, id: &str) {
         if let Ok(Some(mut chat)) = self.archive.chat(id) {
             self.polish_chat(&mut chat);
             self.emit(Event::ChatUpdated(Box::new(chat)));
@@ -1637,6 +1594,7 @@ impl Worker {
             log::info!("link: {}", status.log_label());
             self.invalidate_list_changes();
             self.status = status.clone();
+            self.recovery_status_changed();
             self.emit(Event::Link(status));
         }
     }
@@ -1687,12 +1645,23 @@ impl Worker {
     }
 
     fn load_state(&mut self) {
+        if !matches!(self.archive.has_uncertain_archives(), Ok(false)) {
+            self.emit(Event::Error(
+                crate::backend::ARCHIVE_REMOTE_UNCERTAIN.into(),
+            ));
+        }
         self.identity.me_pn = self.archive.meta("me_pn").ok().flatten();
         self.identity.me_lid = self.archive.meta("me_lid").ok().flatten();
         self.identity.me_name = self.archive.meta("me_name").ok().flatten();
         self.identity.me_about = self.archive.meta("me_about").ok().flatten();
         if let Ok(lids) = self.archive.lids() {
             self.identity.lid_to_pn = lids.into_iter().collect();
+            self.identity.pn_to_lid = self
+                .identity
+                .lid_to_pn
+                .iter()
+                .map(|(lid, pn)| (pn.clone(), lid.clone()))
+                .collect();
         }
         if let Ok(contacts) = self.archive.contacts() {
             self.identity.contacts = contacts
@@ -1703,6 +1672,17 @@ impl Worker {
         self.emit(Event::Contacts(
             self.identity.contacts.values().cloned().collect(),
         ));
+        if let Ok(saved) = self.archive.address_book() {
+            self.identity.address_book = saved.into_iter().collect();
+        }
+        self.emit(Event::AddressBook(
+            self.identity
+                .address_book
+                .iter()
+                .map(|id| (self.canonical_str(id), true))
+                .collect(),
+        ));
+        self.emit_status_privacy();
         self.emit_chats();
         self.emit_profile();
     }
@@ -1710,6 +1690,7 @@ impl Worker {
     /// Refreshes stored quote ids and names with current mappings.
     fn polish(&self, message: &mut Message) {
         self.polish_poll(message);
+        self.polish_hd(message);
         // Archived messages may predate the contact's current name.
         if !message.from_me
             && let Some(name) = self.contact_name(&message.sender)

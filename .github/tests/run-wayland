@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -eu
+
+runtime=$(mktemp -d)
+cleanup() {
+    local status=$?
+    # The document portal can outlive the private bus. Never descend into its FUSE mount.
+    shopt -s dotglob nullglob
+    for ((attempt = 0; attempt < 100; attempt++)); do
+        for entry in "$runtime"/*; do
+            if [[ "$entry" != "$runtime/doc" ]]; then
+                rm -rf --one-file-system -- "$entry" || exit 1
+            fi
+        done
+        rmdir -- "$runtime/doc" 2>/dev/null || :
+        if rmdir -- "$runtime" 2>/dev/null; then
+            exit "$status"
+        fi
+        sleep 0.05
+    done
+    echo "Could not clean private runtime $runtime" >&2
+    exit 1
+}
+trap cleanup EXIT
+unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
+export XDG_RUNTIME_DIR="$runtime" XDG_CONFIG_HOME="$runtime/config"
+export XDG_CACHE_HOME="$runtime/cache"
+export XDG_DATA_HOME="$runtime/data" XDG_STATE_HOME="$runtime/state"
+export GDK_BACKEND=wayland GSK_RENDERER=cairo GSETTINGS_BACKEND=memory
+plugin=()
+if [[ ${1:-} == --input ]]; then
+    shift
+    tools=$(cd "$(dirname "$0")" && pwd)
+    cc -Werror -shared -fPIC "$tools/mutter-input.c" -o "$runtime/input.so" \
+        $(pkg-config --cflags --libs libmutter-51 gdk-pixbuf-2.0 xkbcommon gio-unix-2.0)
+    plugin=(--mutter-plugin="$runtime/input.so")
+    export ZAPTIDE_TEST_PRIVATE_WAYLAND=1
+fi
+dbus-run-session -- mutter --headless --no-x11 --wayland-display=zaptide-test \
+    --virtual-monitor=1600x1000 "${plugin[@]}" -- "$@"

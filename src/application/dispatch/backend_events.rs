@@ -1,5 +1,5 @@
 use super::*;
-use crate::application::conversation::{TranscriptChange, sender_in_window};
+use crate::application::transcript_batch::{TranscriptChange, sender_in_window};
 use crate::i18n::gettext;
 
 pub(in crate::application) fn poll_error_message(event: &Event) -> Option<String> {
@@ -58,15 +58,46 @@ pub(super) fn handle_backend_ready(
             app.toast(&feedback);
         }
         match event {
+            Event::SharedLinkSaved {
+                uri,
+                request,
+                saved,
+            } => {
+                app.shared_link_saved(account, uri, request, saved, &sender);
+                if saved
+                    && (!app.link.is_connected() || !app.link_ready_accounts.contains(&account))
+                {
+                    app.toast(&gettext("The link is saved until you connect"));
+                }
+            }
+            Event::SharedLinksLoaded { links } => {
+                app.show_saved_shared_links(links, &sender);
+            }
+            Event::LinkPhoneChecked {
+                phone,
+                request,
+                status,
+            } => {
+                app.finish_link_lookup(phone, request, status, &sender);
+            }
             Event::Link(link) => {
+                app.close_chat_row_menu();
                 if matches!(link, LinkStatus::LoggedOut) {
+                    app.link_ready_accounts.remove(&account);
                     app.account_known = false;
                     app.leave_screen();
+                    app.recent_stickers.clear();
+                    app.favorite_stickers.clear();
+                    app.phone_favorite_stickers.clear();
+                    app.sticker_packs.clear();
                     clear_avatar_textures();
                     app.notifications.clear_account(account);
                     app.chat_snapshots.clear();
                     app.custom_lists = None;
+                    app.lists_updating = false;
                     app.contacts.clear();
+                    app.address_book.clear();
+                    app.status_privacy = Default::default();
                     app.avatars.clear();
                     app.drafts.clear();
                     app.account_receipts_off = false;
@@ -92,7 +123,10 @@ pub(super) fn handle_backend_ready(
                     }
                 }
                 app.link = link;
+                app.process_waiting_shared_links(&sender);
+                app.list_creating = None;
                 app.sync_list_manager(&sender);
+                app.sync_list_name_dialog();
                 (app.page_title, app.status) = link_page(&app.link);
                 app.sync_translucent_sidebar();
             }
@@ -100,12 +134,24 @@ pub(super) fn handle_backend_ready(
             Event::Profile { phone, name } => app.remember_profile(account, phone, name, &sender),
             Event::Syncing(syncing) => app.syncing = syncing,
             Event::Chats(chats) => {
+                app.close_chat_row_menu();
                 app.apply_chat_changes(vec![ChatChange::Snapshot(chats)]);
+                app.link_ready_accounts.insert(account);
+                app.process_waiting_shared_links(&sender);
+                app.sync_list_name_dialog();
             }
             Event::CustomLists(lists) => {
+                app.close_chat_row_menu();
                 let had_selected_list = app.selected_custom_list.is_some();
+                if lists.is_some() {
+                    app.lists_updating = false;
+                }
                 app.custom_lists = lists;
+                if let Some(dialog) = &app.profile_dialog {
+                    dialog.set_lists(app.custom_lists.as_ref().map(Vec::len), app.lists_updating);
+                }
                 app.sync_list_manager(&sender);
+                app.sync_list_name_dialog();
                 app.set_custom_list_filter(app.selected_custom_list.clone());
                 if had_selected_list && app.selected_custom_list.is_none() {
                     app.chat_projection.clear_selection();
@@ -114,6 +160,15 @@ pub(super) fn handle_backend_ready(
                         .set_selected(gtk::INVALID_LIST_POSITION);
                 }
                 app.chats_dirty = true;
+            }
+            Event::CustomListsUpdating(updating) => {
+                app.close_chat_row_menu();
+                app.lists_updating = updating && app.custom_lists.is_none();
+                if let Some(dialog) = &app.profile_dialog {
+                    dialog.set_lists(app.custom_lists.as_ref().map(Vec::len), app.lists_updating);
+                }
+                app.sync_list_manager(&sender);
+                app.sync_sidebar();
             }
             Event::CustomListChange {
                 kind,
@@ -128,6 +183,24 @@ pub(super) fn handle_backend_ready(
                 list_name, outcome, ..
             } => {
                 app.show_list_deletion_outcome(list_name.as_deref(), outcome);
+            }
+            Event::CustomListCreation {
+                list_name,
+                outcome,
+                chat,
+                added,
+                ..
+            } => {
+                app.show_list_creation_outcome(&list_name, outcome, chat.as_deref(), added);
+                app.sync_list_manager(&sender);
+            }
+            Event::CustomListRename {
+                list,
+                list_name,
+                name,
+                outcome,
+            } => {
+                app.show_list_rename_outcome(&list, &list_name, &name, outcome);
             }
             Event::ChatIdentity { alias, canonical } => {
                 app.contacts.remove(&alias);
@@ -159,6 +232,9 @@ pub(super) fn handle_backend_ready(
                         .entry(canonical.clone())
                         .or_default()
                         .extend(paths);
+                }
+                if app.send_hd.remove(&alias) {
+                    app.send_hd.insert(canonical.clone());
                 }
                 if let Some(image) = app.pending_clipboard_images.remove(&alias) {
                     app.pending_clipboard_images
@@ -198,11 +274,15 @@ pub(super) fn handle_backend_ready(
                 }
             }
             Event::ChatUpdated(chat) => {
-                app.apply_chat_changes(vec![ChatChange::Update(*chat)]);
+                app.close_chat_row_menu_for(&chat.id);
+                app.apply_chat_changes(vec![ChatChange::Update(chat)]);
+                app.sync_list_name_dialog();
                 app.read_open_chat();
             }
             Event::ChatDeleted(chat) => {
+                app.close_chat_row_menu_for(&chat);
                 app.apply_chat_changes(vec![ChatChange::Remove(chat)]);
+                app.sync_list_name_dialog();
             }
 
             Event::RefreshTranscript => {
@@ -273,13 +353,16 @@ pub(super) fn handle_backend_ready(
                 saved,
                 packs,
                 recent,
+                favorites,
             } => {
                 let changed = saved != app.favorite_stickers
                     || packs != app.sticker_packs
-                    || recent != app.recent_stickers;
+                    || recent != app.recent_stickers
+                    || favorites != app.phone_favorite_stickers;
                 app.favorite_stickers = saved;
                 app.sticker_packs = packs;
                 app.recent_stickers = recent;
+                app.phone_favorite_stickers = favorites;
                 if changed {
                     app.refresh_sticker_picker(&sender);
                 }
@@ -316,6 +399,15 @@ pub(super) fn handle_backend_ready(
                 message,
                 result,
             } => app.media_completed(&chat, &message, result),
+            Event::Statuses(threads) => app.statuses_loaded(threads),
+            Event::AddressBook(changes) => {
+                super::super::status_tab::apply_address_book(&mut app.address_book, changes)
+            }
+            Event::StatusPrivacy(privacy) => app.status_privacy = privacy,
+            Event::StatusMedia { sender, id, result } => {
+                app.status_media_ready(sender, id, result);
+            }
+            Event::StatusFinished { op, success, .. } => app.status_finished(op, success),
             Event::StarChanged {
                 chat,
                 id,
@@ -338,6 +430,31 @@ pub(super) fn handle_backend_ready(
             Event::StarredIds { chat, ids } => app.starred_ids_loaded(&chat, ids),
             Event::StarredList(list) => app.starred_list_loaded(list, &sender),
             Event::MessageDeleted { chat, id } => app.message_deleted(&chat, &id),
+            Event::HdCopy {
+                chat,
+                message,
+                copy,
+            } => app.hd_copy_known(&chat, message, copy),
+            Event::HdArrived { chat, id } => app.hd_arrived(chat, id),
+            Event::ChannelInvitePreview { request, result } => {
+                app.channel_invite_previewed(request, result)
+            }
+            Event::ChannelFollowed { error, .. } => {
+                app.channel_feedback(error, gettext("You now follow this channel"))
+            }
+            Event::ChannelUnfollowed { error, .. } => {
+                app.channel_feedback(error, gettext("You unfollowed the channel"))
+            }
+            Event::ChannelCreated { result } => app.channel_created(result),
+            Event::ChannelUpdated { error, .. } => {
+                app.channel_feedback(error, gettext("Channel saved"))
+            }
+            Event::ChannelDeleted { error, .. } => {
+                app.channel_feedback(error, gettext("Channel deleted"))
+            }
+            Event::UploadStarted { row } => app.upload_started(*row),
+            Event::UploadProgress { chat, id, percent } => app.upload_progress(&chat, &id, percent),
+            Event::UploadEnded { chat, id } => app.upload_ended(&chat, &id),
             Event::Calls { entries, seen_at } => app.calls_loaded(entries, seen_at),
             event @ (Event::Call(_)
             | Event::CallWaiting(_)
@@ -477,6 +594,7 @@ pub(super) fn handle_backend_ready(
                 }
                 update_avatar_texture_reference(previous, path);
                 app.chats_dirty = true;
+                app.refresh_status_avatars(&id);
                 if sender_in_window(
                     &app.open_chat.message_ids,
                     &app.open_chat.message_snapshots,
@@ -507,7 +625,7 @@ pub(super) fn handle_backend_ready(
                 {
                     dialog.set_about(about.as_deref().unwrap_or_default());
                 }
-                if let Some((chat, row)) = &app.info_about
+                if let Some((chat, row)) = &app.chat_info.about
                     && chat == &id
                     && let Some(about) = about
                 {
@@ -519,9 +637,8 @@ pub(super) fn handle_backend_ready(
                 let display_name = name
                     .filter(|name| !name.trim().is_empty())
                     .unwrap_or_else(|| crate::util::phone(&id));
-                app.apply_chat_changes(vec![ChatChange::Update(crate::model::Chat::new(
-                    id.clone(),
-                    display_name,
+                app.apply_chat_changes(vec![ChatChange::Update(Box::new(
+                    crate::model::Chat::new(id.clone(), display_name),
                 ))]);
                 app.status = gettext("Contact is on WhatsApp");
                 sender.input(Input::OpenChatId(id));

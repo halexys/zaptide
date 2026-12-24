@@ -1,3 +1,4 @@
+use super::transcript_batch::{OpenTranscript, TranscriptChange, absorb_transcript_change};
 use super::*;
 use crate::i18n::gettext;
 
@@ -54,6 +55,7 @@ impl NativeApplication {
     /// nothing is marked read, since reading only follows the open chat.
     pub(super) fn close_chat(&mut self) {
         self.close_media_viewer();
+        self.close_status_viewer();
         let Some(chat) = self.open_chat.active_chat.clone() else {
             return;
         };
@@ -110,6 +112,24 @@ impl NativeApplication {
         self.composer.begin_reply(&chat, message.clone());
         self.open_chat.reply_to = Some((chat, message));
         self.open_chat.editing = None;
+        self.status = gettext("Replying to selected message");
+        self.focus_composer();
+    }
+
+    pub(super) fn reply_to_message(&mut self, target: ChatTarget, id: String) {
+        if target.account != self.active_account
+            || self.open_chat.active_chat.as_deref() != Some(target.chat.as_str())
+            || !self.open_chat.message_ids.contains(&id)
+            || self.message_selection.is_some()
+            || self.open_chat.pending_edit.is_some()
+        {
+            return;
+        }
+        if self.open_chat.editing.is_some() {
+            self.cancel_edit();
+        }
+        self.composer.begin_reply(&target.chat, id.clone());
+        self.open_chat.reply_to = Some((target.chat, id));
         self.status = gettext("Replying to selected message");
         self.focus_composer();
     }
@@ -270,7 +290,9 @@ impl NativeApplication {
             let has_clipboard_image =
                 attachments.is_empty() && self.pending_clipboard_images.contains_key(&chat);
             let remaining = attachments.len().max(1);
+            let hd = self.send_hd.remove(&chat);
             self.pending_send = Some(PendingSend {
+                hd,
                 chat: chat.clone(),
                 text: self.draft.clone(),
                 reply: quote.clone(),
@@ -296,6 +318,7 @@ impl NativeApplication {
                     chat,
                     paths: pending.attachments.clone(),
                     documents,
+                    hd,
                     caption: caption(&wire),
                     quoting: quote,
                     mentions: mentions.clone(),
@@ -346,15 +369,24 @@ impl NativeApplication {
         // Deferred updates land first, so this page changes only its own
         // rows, as when every update was drawn on arrival.
         self.flush_transcript();
-        let anchor = older
+        let channel_refresh = !older && crate::model::is_channel_id(&chat);
+        let anchor = (older || (channel_refresh && !self.transcript_at_bottom()))
             .then(|| motion::reading_anchor(&self.messages.view, &self.open_chat.message_ids))
             .flatten();
         let mut page_ids = std::collections::HashSet::new();
         let messages = messages
             .into_iter()
-            .filter(|message| {
-                page_ids.insert(message.id.clone())
-                    && !self.open_chat.message_snapshots.contains_key(&message.id)
+            .filter_map(|message| {
+                if !page_ids.insert(message.id.clone()) {
+                    return None;
+                }
+                if !self.open_chat.message_snapshots.contains_key(&message.id) {
+                    return Some(message);
+                }
+                if channel_refresh {
+                    self.apply_transcript_change(TranscriptChange::Message(Box::new(message)));
+                }
+                None
             })
             .collect::<Vec<_>>();
         let live_messages_appended = !older && !messages.is_empty();
@@ -384,7 +416,13 @@ impl NativeApplication {
                 self.open_chat.message_ids.push(message.id.clone());
                 self.open_chat
                     .message_snapshots
-                    .insert(message.id.clone(), message.clone());
+                    .insert(message.id.clone(), message);
+            }
+            if channel_refresh {
+                let snapshots = &self.open_chat.message_snapshots;
+                self.open_chat
+                    .message_ids
+                    .sort_by_key(|id| snapshots[id].timestamp);
             }
         }
         for id in trim_message_window(&mut self.open_chat.message_ids, older, ACTIVE_MESSAGE_LIMIT)
@@ -398,8 +436,7 @@ impl NativeApplication {
         self.queue_waveforms();
         self.rebuild_message_rows(live_messages_appended);
         self.sync_transcript();
-        if older
-            && let Some((anchor, offset)) = anchor
+        if let Some((anchor, offset)) = anchor
             && let Some(position) = self
                 .open_chat
                 .message_ids
@@ -460,6 +497,12 @@ impl NativeApplication {
 
     /// Applies a message update or contact change from a backend batch.
     pub(super) fn apply_transcript_change(&mut self, change: TranscriptChange) {
+        // A photo deleted for everyone no longer offers its HD copy.
+        if let TranscriptChange::Message(message) = &change
+            && !matches!(message.content, crate::model::Content::Image { .. })
+        {
+            self.open_chat.hd_copies.remove(&message.id);
+        }
         let message_changed = absorb_transcript_change(
             &mut OpenTranscript {
                 active_chat: self.open_chat.active_chat.as_deref(),
@@ -613,6 +656,9 @@ impl NativeApplication {
                 }
             }
             if !pending.failed_attachments.is_empty() {
+                if pending.hd {
+                    self.send_hd.insert(chat.clone());
+                }
                 self.pending_attachments
                     .entry(chat.clone())
                     .or_default()
@@ -631,7 +677,7 @@ impl NativeApplication {
                 .message_snapshots
                 .get(id)
                 .map(|m| m.summary());
-            return ("Editing message".into(), preview.unwrap_or_default());
+            return (gettext("Editing message"), preview.unwrap_or_default());
         }
         let Some(message) = self
             .open_chat
@@ -639,10 +685,10 @@ impl NativeApplication {
             .as_ref()
             .and_then(|(_, id)| self.open_chat.message_snapshots.get(id))
         else {
-            return ("Replying to message".into(), String::new());
+            return (gettext("Replying to message"), String::new());
         };
         let who = if message.from_me {
-            "yourself".to_owned()
+            gettext("yourself")
         } else {
             contact_sender_label(
                 message.sender_name.as_deref(),
@@ -650,7 +696,10 @@ impl NativeApplication {
                 &self.contacts,
             )
         };
-        (format!("Replying to {who}"), message.summary())
+        (
+            gettext("Replying to {who}").replace("{who}", &who),
+            message.summary(),
+        )
     }
 
     pub(super) fn can_attach(&self) -> bool {
@@ -661,7 +710,7 @@ impl NativeApplication {
                 .active_chat
                 .as_deref()
                 .and_then(|id| self.chat_snapshots.iter().find(|chat| chat.id == id))
-                .is_some_and(|chat| chat.can_send())
+                .is_some_and(|chat| chat.can_send() && !chat.is_channel())
     }
 
     pub(super) fn sync_transcript(&mut self) {
@@ -676,6 +725,14 @@ impl NativeApplication {
             &self.contacts,
         );
         self.open_chat.pending_transcript.text = false;
+    }
+
+    fn transcript_at_bottom(&self) -> bool {
+        // A covered window gets no frames, so an active glide finishes once shown.
+        gliding()
+            || self.messages.view.vadjustment().is_none_or(|adjustment| {
+                adjustment.value() + adjustment.page_size() >= adjustment.upper() - 48.0
+            })
     }
 
     pub(super) fn rebuild_message_rows(&mut self, live_messages_appended: bool) {
@@ -698,31 +755,15 @@ impl NativeApplication {
                     .position(|id| id == marker)
             })
             .map_or(0, |position| len - position);
-        let messages = self
+        let mut messages = self
             .open_chat
             .message_ids
             .iter()
             .filter_map(|id| self.open_chat.message_snapshots.get(id).cloned())
             .collect::<Vec<_>>();
-        // Channel posts come from the channel itself, which is no contact:
-        // name them after the chat instead of showing its raw ID.
-        let channel_name = self
-            .open_chat
-            .active_chat
-            .as_deref()
-            .filter(|id| crate::model::ChatKind::is_channel_id(id))
-            .and_then(|id| self.chat_snapshots.iter().find(|chat| chat.id == id))
-            .map(|chat| chat.name.clone())
-            .filter(|name| !name.trim().is_empty());
-        let mut messages = messages;
-        if let Some(name) = &channel_name {
-            for message in &mut messages {
-                if crate::model::ChatKind::is_channel_id(&message.sender) {
-                    message.sender_name = Some(name.clone());
-                }
-            }
-        }
+        messages.extend(self.upload_previews());
         let voice = |message: &crate::model::Message| self.project_voice(message);
+        let sticker_sound = |message: &crate::model::Message| self.project_sticker_sound(message);
         let (mut rows, unread_row) = message_rows(
             messages,
             unread,
@@ -735,18 +776,38 @@ impl NativeApplication {
                 link_previews: self.settings.link_previews,
                 pointer_sender: &self.pointer_sender,
                 audio_registry: &self.audio_registry(),
+                sticker_sound_registry: &self.sticker_sound_registry(),
                 voice: &voice,
+                sticker_sound: &sticker_sound,
             },
         );
         for row in &mut rows {
             row.account = self.active_account;
+            let photos = if row.album.is_empty() {
+                std::slice::from_ref(&row.message)
+            } else {
+                &row.album
+            };
+            row.upload = super::uploads::percent_of(
+                &self.uploads,
+                photos.iter().map(|message| message.id.as_str()),
+            );
+            row.hd = (!row.collapsed)
+                .then(|| {
+                    super::hd::hd_offer(
+                        photos
+                            .iter()
+                            .filter(|message| {
+                                matches!(message.content, crate::model::Content::Image { .. })
+                            })
+                            .map(|message| message.id.as_str()),
+                        &self.open_chat.hd_copies,
+                        &self.open_chat.hd_downloading,
+                    )
+                })
+                .flatten();
         }
-        // A glide still under way counts as the end: a covered window gets no
-        // frames, so the glide waits there and finishes once it is shown.
-        let at_bottom = gliding()
-            || self.messages.view.vadjustment().is_none_or(|adjustment| {
-                adjustment.value() + adjustment.page_size() >= adjustment.upper() - 48.0
-            });
+        let at_bottom = self.transcript_at_bottom();
         // Rebinding only the changed span keeps the reader's scroll position
         // through receipts, reactions, and incoming messages.
         let old_len = self.messages.len() as usize;
@@ -870,150 +931,6 @@ impl NativeApplication {
     }
 }
 
-/// Transcript work a backend batch defers to its end, so a burst of receipts
-/// or push names rebuilds the open conversation once instead of per event.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct PendingTranscript {
-    rows: bool,
-    text: bool,
-}
-
-impl PendingTranscript {
-    pub(super) fn mark(&mut self) {
-        self.rows = true;
-        self.text = true;
-    }
-
-    /// For changes that alter rows but not the copied text, such as media
-    /// state or avatars.
-    pub(super) fn mark_rows(&mut self) {
-        self.rows = true;
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.rows = false;
-        self.text = false;
-    }
-}
-
-pub(super) enum TranscriptChange {
-    Message(Box<crate::model::Message>),
-    Contacts(Vec<crate::model::Contact>),
-}
-
-/// The open conversation's state that message updates and contact changes
-/// write to.
-pub(super) struct OpenTranscript<'a> {
-    pub(super) active_chat: Option<&'a str>,
-    pub(super) ids: &'a [String],
-    pub(super) snapshots: &'a mut std::collections::HashMap<String, crate::model::Message>,
-    pub(super) editable: &'a mut std::collections::HashMap<String, String>,
-    pub(super) contacts: &'a mut std::collections::HashMap<String, crate::model::Contact>,
-    pub(super) pending: &'a mut PendingTranscript,
-}
-
-/// Applies one change from a backend batch and marks what the end of the
-/// batch has to redraw. Returns whether a message of the open window changed.
-pub(super) fn absorb_transcript_change(
-    open: &mut OpenTranscript<'_>,
-    change: TranscriptChange,
-) -> bool {
-    match change {
-        TranscriptChange::Message(message) => {
-            let changed =
-                absorb_message_update(open.active_chat, open.snapshots, open.editable, *message);
-            if changed {
-                open.pending.mark();
-            }
-            changed
-        }
-        // An empty list clears contacts on logout; otherwise the backend
-        // sends the full set or single updates.
-        TranscriptChange::Contacts(contacts) => {
-            if contacts_touch_window(open.ids, open.snapshots, &contacts) {
-                open.pending.mark();
-            }
-            if contacts.is_empty() {
-                open.contacts.clear();
-            }
-            open.contacts.extend(
-                contacts
-                    .into_iter()
-                    .map(|contact| (contact.id.clone(), contact)),
-            );
-            false
-        }
-    }
-}
-
-/// Whether someone else's messages in the open window show `id`'s avatar.
-pub(super) fn sender_in_window(
-    ids: &[String],
-    snapshots: &std::collections::HashMap<String, crate::model::Message>,
-    id: &str,
-) -> bool {
-    ids.iter()
-        .filter_map(|known| snapshots.get(known))
-        .any(|message| !message.from_me && message.sender == id)
-}
-
-/// Stores an update to a message of the open window. Returns whether it
-/// changed the window; updates for other chats or unseen rows are ignored.
-fn absorb_message_update(
-    active_chat: Option<&str>,
-    snapshots: &mut std::collections::HashMap<String, crate::model::Message>,
-    editable: &mut std::collections::HashMap<String, String>,
-    message: crate::model::Message,
-) -> bool {
-    if active_chat != Some(message.chat.as_str()) || !snapshots.contains_key(&message.id) {
-        return false;
-    }
-    match editable_text(&message) {
-        Some(text) => {
-            editable.insert(message.id.clone(), text);
-        }
-        None => {
-            editable.remove(&message.id);
-        }
-    }
-    snapshots.insert(message.id.clone(), message);
-    true
-}
-
-/// Whether new contact details can change names in the open window.
-fn contacts_touch_window(
-    ids: &[String],
-    snapshots: &std::collections::HashMap<String, crate::model::Message>,
-    contacts: &[crate::model::Contact],
-) -> bool {
-    if ids.is_empty() {
-        return false;
-    }
-    if contacts.is_empty() {
-        return true;
-    }
-    let changed = contacts
-        .iter()
-        .map(|contact| contact.id.as_str())
-        .collect::<std::collections::HashSet<_>>();
-    ids.iter()
-        .filter_map(|id| snapshots.get(id))
-        .any(|message| {
-            (!message.from_me && changed.contains(message.sender.as_str()))
-                || message.quoted.as_ref().is_some_and(|quote| {
-                    changed.contains(quote.sender.as_str())
-                        || quote
-                            .mentions
-                            .iter()
-                            .any(|mention| changed.contains(mention.id.as_str()))
-                })
-                || message
-                    .mentions
-                    .iter()
-                    .any(|mention| changed.contains(mention.id.as_str()))
-        })
-}
-
 pub(super) fn transcript_rows(
     ids: &[String],
     snapshots: &std::collections::HashMap<String, crate::model::Message>,
@@ -1035,8 +952,13 @@ pub(super) struct RowInputs<'a, S> {
     pub(super) link_previews: bool,
     pub(super) pointer_sender: &'a S,
     pub(super) audio_registry: &'a AudioRegistry,
+    pub(super) sticker_sound_registry: &'a StickerSoundRegistry,
     pub(super) voice:
         &'a dyn Fn(&crate::model::Message) -> Option<crate::native_voice::VoiceMessage>,
+    pub(super) sticker_sound: &'a dyn Fn(
+        &crate::model::Message,
+    )
+        -> Option<crate::native_sticker_sound::StickerSoundState>,
 }
 
 /// Rows for the open window, and the position of the unread divider.
@@ -1072,6 +994,7 @@ pub(super) fn message_rows<S: Clone>(
         .enumerate()
         .map(|(index, mut message)| {
             let audio = (inputs.voice)(&message);
+            let sticker_sound = (inputs.sticker_sound)(&message);
             let (show_sender, mut show_timestamp) = boundaries[index];
             if !inputs.link_previews
                 && let crate::model::Content::Text { preview, .. } = &mut message.content
@@ -1104,6 +1027,8 @@ pub(super) fn message_rows<S: Clone>(
                 inputs.audio_registry.clone(),
             );
             row.audio = audio;
+            row.sticker_sound_registry = inputs.sticker_sound_registry.clone();
+            row.sticker_sound = sticker_sound;
             row.album = album;
             row.collapsed = roles[index] == AlbumRole::Follower;
             row.selected = inputs
@@ -1167,6 +1092,7 @@ mod tests {
         let starred = Default::default();
         let kept = Default::default();
         let registry = Default::default();
+        let sticker_registry = Default::default();
         let rows = |messages| {
             message_rows(
                 messages,
@@ -1180,7 +1106,9 @@ mod tests {
                     link_previews: true,
                     pointer_sender: &(),
                     audio_registry: &registry,
+                    sticker_sound_registry: &sticker_registry,
                     voice: &|_| None,
+                    sticker_sound: &|_| None,
                 },
             )
             .0
@@ -1243,6 +1171,7 @@ mod escape_tests {
 #[cfg(test)]
 mod batch_tests {
     use super::*;
+    use crate::application::transcript_batch::{PendingTranscript, sender_in_window};
     use crate::model::{Contact, Delivery, MentionRef, Message, Reaction};
     use std::collections::{HashMap, HashSet};
 
@@ -1293,6 +1222,7 @@ mod batch_tests {
                     sender: person(1),
                     from_me: false,
                     emoji: "👍".into(),
+                    count: None,
                 });
             }
             changes.push(TranscriptChange::Message(Box::new(message)));
@@ -1320,6 +1250,7 @@ mod batch_tests {
         starred: HashSet<String>,
         kept: HashSet<String>,
         registry: AudioRegistry,
+        sticker_registry: StickerSoundRegistry,
         rows: Vec<MessageRow<()>>,
         text: Vec<crate::native_transcript::TranscriptRow>,
         rebuilds: usize,
@@ -1344,6 +1275,7 @@ mod batch_tests {
                 starred: HashSet::new(),
                 kept: HashSet::new(),
                 registry: AudioRegistry::default(),
+                sticker_registry: StickerSoundRegistry::default(),
                 rows: Vec::new(),
                 text: Vec::new(),
                 rebuilds: 0,
@@ -1374,7 +1306,9 @@ mod batch_tests {
                     link_previews: true,
                     pointer_sender: &(),
                     audio_registry: &self.registry,
+                    sticker_sound_registry: &self.sticker_registry,
                     voice: &|_| None,
+                    sticker_sound: &|_| None,
                 },
             )
             .0;
@@ -1550,6 +1484,7 @@ mod batch_tests {
             sender: person(3),
             from_me: false,
             emoji: "👍".into(),
+            count: None,
         });
         assert!(message.mentions.is_empty());
         let everyone = [

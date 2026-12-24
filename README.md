@@ -6,7 +6,7 @@
 
 A native WhatsApp companion for Linux, built with Rust, GTK4 and libadwaita.
 
-[Download](https://github.com/luminusOS/zaptide/releases/latest) · [User guide](docs/user-guide.md) · [Report a bug](https://github.com/luminusOS/zaptide/issues)
+[Download](https://github.com/luminusOS/zaptide/releases/latest) · [User guide](https://wiki.luminusos.org/zaptide/guide/) · [Report a bug](https://github.com/luminusOS/zaptide/issues)
 
 </div>
 
@@ -28,7 +28,7 @@ without a browser engine. Messages stay in a local, encrypted archive.
 - Light, dark and custom themes.
 
 Voice and video calls are experimental. Calls against a phone have not been
-verified; see [call limitations](docs/user-guide.md#calls) before relying on them.
+verified; see [call limitations](https://wiki.luminusos.org/zaptide/calls/) before relying on them.
 Group calls, status posts, communities and group administration are not supported.
 
 ## Install
@@ -38,25 +38,29 @@ with the rest of your Flatpak apps. Runtimes come from Flathub, which Flatpak
 adds if it is missing:
 
 ```sh
-flatpak install --user --from https://flatpak.luminusos.org/stable/dev.luminusos.ZapTide.flatpakref
-flatpak run dev.luminusos.ZapTide
+flatpak install --user --from https://flatpak.luminusos.org/stable/org.luminusos.ZapTide.flatpakref
+flatpak run org.luminusos.ZapTide
 ```
 
 Release candidates use the testing channel:
-`https://flatpak.luminusos.org/testing/dev.luminusos.ZapTide.flatpakref`.
+`https://flatpak.luminusos.org/testing/org.luminusos.ZapTide.flatpakref`.
 
-If you installed a Flatpak bundle from GitHub, move it to the repository once.
-Your chats, keys and settings stay:
-
-```sh
-flatpak remote-add --user --if-not-exists luminus https://flatpak.luminusos.org/stable/luminus-stable.flatpakrepo
-flatpak install --user --reinstall luminus dev.luminusos.ZapTide//stable
-```
-
-> [!NOTE]
-> ZapTide's Flatpak ID is changing to `org.luminusos.ZapTide`. Repository
-> installs move to it automatically. Open ZapTide 0.9.0 or later once before
-> that update so your archive keys move with it.
+> [!IMPORTANT]
+> Before 1.0 the Flatpak was called `dev.luminusos.ZapTide`. Do not install the
+> new ID next to it: run `flatpak update`, which offers to replace the old ID
+> and moves your chats, keys and settings along. This needs ZapTide 0.9.0 to
+> have been opened once, so it hands your archive keys over. A Flatpak bundle
+> from GitHub must move to the repository first:
+>
+> ```sh
+> flatpak remote-add --user --if-not-exists luminus https://flatpak.luminusos.org/stable/luminus-stable.flatpakrepo
+> flatpak install --user --reinstall luminus dev.luminusos.ZapTide//stable
+> flatpak run dev.luminusos.ZapTide
+> ```
+>
+> Quit it, then run `flatpak update`. Permissions you granted to the old ID,
+> such as camera access, are asked again. Going back to a version before 1.0
+> afterwards is not supported.
 
 Flatpak bundles and AppImages for x86_64 or aarch64 (ARM64) are also on the
 [releases page](https://github.com/luminusOS/zaptide/releases/latest). Native
@@ -75,14 +79,14 @@ link with your phone number. History may take a few minutes to arrive.
 > [!IMPORTANT]
 > Backups need the archive and its keyring credential. `archive.db` alone cannot
 > be decrypted. Downloads and settings are not encrypted. Read
-> [data and backups](docs/user-guide.md#data-and-backups) before moving or deleting files.
+> [data and backups](https://wiki.luminusos.org/zaptide/data/) before moving or deleting files.
 > ZapTide removes disappearing messages with a known deadline from the local
-> archive. See [disappearing messages](docs/user-guide.md#view-once-pins-and-disappearing-messages)
+> archive. See [disappearing messages](https://wiki.luminusos.org/zaptide/messages/#view-once-pins-and-disappearing-messages)
 > for limits on cleanup and kept messages.
 
 ## Documentation
 
-Read the [user guide](docs/user-guide.md) for updates, preferences, media and
+Read the [user guide](https://wiki.luminusos.org/zaptide/guide/) on the Luminus wiki for updates, preferences, media and
 known limitations. For source builds, dependencies and development checks, see
 [CONTRIBUTING.md](CONTRIBUTING.md) and [PACKAGING.md](PACKAGING.md).
 [ARCHITECTURE.md](ARCHITECTURE.md) describes the code; [AGENTS.md](AGENTS.md)

@@ -7,8 +7,13 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+pub mod batch_chat_results;
 pub mod call;
 pub use call::CallOutcome;
+pub mod list_color;
+pub mod list_members;
+pub mod list_name;
+pub mod status;
 
 use crate::i18n::gettext;
 
@@ -17,6 +22,7 @@ use crate::i18n::gettext;
 pub struct CustomChatList {
     pub id: String,
     pub name: Option<String>,
+    pub color: Option<i32>,
     pub members: std::sync::Arc<std::collections::HashSet<ChatId>>,
     /// The phone lets this list be changed.
     pub editable: bool,
@@ -26,6 +32,10 @@ pub struct CustomChatList {
     pub pending_removal: std::sync::Arc<std::collections::HashSet<ChatId>>,
     /// A request to delete the list is awaiting a committed projection.
     pub pending_delete: bool,
+    /// The requested name of a rename awaiting the committed projection.
+    pub pending_rename: Option<String>,
+    /// Creating this list with a chat still needs its original definition.
+    pub pending_creation_add: bool,
 }
 
 /// What a request does to the chats of one list.
@@ -44,6 +54,11 @@ pub enum ListChangeOutcome {
     Rejected,
     /// The destination or connected, synced session could not be validated.
     Unavailable,
+    /// A list with the same name already exists or a pending write claims it.
+    NameTaken,
+    /// The committed app state shows the new list's identifier with another
+    /// definition, so another device is using it.
+    Conflict,
 }
 
 /// Labels kept in `Content::Unsupported`. Archives written by earlier
@@ -78,13 +93,54 @@ pub enum ChatKind {
     Broadcast,
 }
 
-impl ChatKind {
-    /// Whether `id` is a WhatsApp channel (newsletter), as opposed to a
-    /// broadcast list the user sends to.
-    pub fn is_channel_id(id: &str) -> bool {
-        id.rsplit('@').next() == Some("newsletter")
+/// Whether `id` names a WhatsApp channel (`@newsletter`).
+pub fn is_channel_id(id: &str) -> bool {
+    id.ends_with("@newsletter") || id == "newsletter"
+}
+
+/// Viewer's role in a WhatsApp channel (`@newsletter`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChannelRole {
+    Owner,
+    Admin,
+    #[default]
+    Subscriber,
+    Guest,
+}
+
+impl ChannelRole {
+    /// Owners and admins can publish, edit and delete channel posts.
+    pub fn can_post(self) -> bool {
+        matches!(self, Self::Owner | Self::Admin)
     }
 
+    /// Whether this account follows the channel.
+    pub fn is_following(self) -> bool {
+        matches!(self, Self::Owner | Self::Admin | Self::Subscriber)
+    }
+}
+
+/// Metadata for a WhatsApp channel (`@newsletter`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelInfo {
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub subscriber_count: u64,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default)]
+    pub invite_code: Option<String>,
+    #[serde(default)]
+    pub role: ChannelRole,
+    #[serde(default)]
+    pub picture_path: Option<String>,
+    #[serde(default)]
+    pub preview_path: Option<String>,
+}
+
+impl ChatKind {
     pub fn from_id(id: &str) -> Self {
         match id.rsplit('@').next() {
             Some("g.us") => Self::Group,
@@ -104,6 +160,7 @@ pub struct Chat {
     pub last_activity: i64,
     pub unread: u32,
     pub archived: bool,
+    pub archive_uncertainty: Option<String>,
     pub pinned: bool,
     /// Pin time in Unix milliseconds; zero for older archives with no ordering.
     pub pinned_at: i64,
@@ -121,6 +178,8 @@ pub struct Chat {
     pub ephemeral_expiration: Option<u32>,
     /// Whether this account administers the group.
     pub admin: bool,
+    /// Channel metadata when this conversation is a `@newsletter`.
+    pub channel: Option<ChannelInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -136,6 +195,7 @@ pub struct LastMessage {
 impl Chat {
     pub fn new(id: ChatId, name: String) -> Self {
         let kind = ChatKind::from_id(&id);
+        let channel = is_channel_id(&id).then(ChannelInfo::default);
         Self {
             id,
             name,
@@ -143,6 +203,7 @@ impl Chat {
             last_activity: 0,
             unread: 0,
             archived: false,
+            archive_uncertainty: None,
             pinned: false,
             pinned_at: 0,
             muted_until: None,
@@ -152,16 +213,42 @@ impl Chat {
             locked: false,
             ephemeral_expiration: None,
             admin: false,
+            channel,
         }
     }
 
-    /// Newsletter publishing permissions are not supported by this client.
+    /// Channels accept posts from owners and admins; broadcast lists are read-only.
     pub fn can_send(&self) -> bool {
-        !self.locked && !self.read_only && self.kind != ChatKind::Broadcast
+        if self.locked || self.read_only {
+            return false;
+        }
+        if self.is_channel() {
+            return self
+                .channel
+                .as_ref()
+                .is_some_and(|channel| channel.role.can_post());
+        }
+        self.kind != ChatKind::Broadcast
     }
 
     pub fn is_group(&self) -> bool {
         self.kind == ChatKind::Group
+    }
+
+    pub fn is_channel(&self) -> bool {
+        is_channel_id(&self.id)
+    }
+
+    pub fn is_channel_owner(&self) -> bool {
+        self.channel
+            .as_ref()
+            .is_some_and(|channel| channel.role == ChannelRole::Owner)
+    }
+
+    pub fn is_following_channel(&self) -> bool {
+        self.channel
+            .as_ref()
+            .is_none_or(|channel| channel.role.is_following())
     }
 
     pub fn muted(&self, now: i64) -> bool {
@@ -273,6 +360,9 @@ pub struct Reaction {
     pub sender: String,
     pub from_me: bool,
     pub emoji: String,
+    /// Aggregated server reaction count on a channel post, when bigger than one row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -310,6 +400,11 @@ pub enum Content {
     Sticker {
         media: Media,
         animated: bool,
+        /// Sound attached to the sticker, if any. Kept separate from the
+        /// image so existing archives read back with `None` and the sticker
+        /// itself keeps working when the sound is missing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio: Option<StickerSound>,
     },
     Location {
         latitude: f64,
@@ -764,6 +859,22 @@ impl Content {
         }
     }
 
+    /// Sound attached to a sticker, if any.
+    pub fn sticker_audio(&self) -> Option<&StickerSound> {
+        match self {
+            Self::Sticker { audio, .. } => audio.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Sound attached to a sticker, for downloads and playback state.
+    pub fn sticker_audio_mut(&mut self) -> Option<&mut StickerSound> {
+        match self {
+            Self::Sticker { audio, .. } => audio.as_mut(),
+            _ => None,
+        }
+    }
+
     /// Which automatic-download preference governs this content, if any.
     pub fn attachment_category(&self) -> Option<crate::settings::AttachmentCategory> {
         use crate::settings::AttachmentCategory;
@@ -827,6 +938,24 @@ pub struct Media {
     /// Omitted from the stored JSON when false, so ordinary media is unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub view_once: bool,
+}
+
+/// The high definition copy WhatsApp sends alongside a standard photo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HdCopy {
+    /// Message id of the copy; downloading it fetches the HD file.
+    pub id: String,
+    pub size: u64,
+    pub downloaded: bool,
+}
+
+/// Sound attached to a sticker. The image stays in `Content::Sticker::media`;
+/// this holds the separate audio download so a missing or failed sound never
+/// breaks the picture itself.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StickerSound {
+    pub media: Media,
+    pub seconds: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1034,6 +1163,7 @@ mod tests {
                 Content::Sticker {
                     media: media(),
                     animated: true,
+                    audio: None,
                 },
                 "Sticker",
             ),
@@ -1168,6 +1298,10 @@ mod tests {
         assert_eq!(ChatKind::from_id("1@lid"), ChatKind::Direct);
         assert_eq!(ChatKind::from_id("1-2@g.us"), ChatKind::Group);
         assert_eq!(ChatKind::from_id("1@newsletter"), ChatKind::Broadcast);
+        assert!(is_channel_id("1@newsletter"));
+        assert!(is_channel_id("newsletter"));
+        assert!(!is_channel_id("status@broadcast"));
+        assert!(!is_channel_id("1@notnewsletter"));
     }
 
     #[test]

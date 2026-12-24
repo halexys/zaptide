@@ -129,8 +129,10 @@ fn audio_reset_for_chat_cancels_and_clears_only_chat_playback_state() {
         waveform_cancel: Some(cancel.clone()),
         waveform_attempted: [key.clone()].into(),
         playing_audio: Some(key.1.clone()),
+        picker_preview_path: None,
         audio_errors: [(key.clone(), "error".into())].into(),
         audio_registry: Default::default(),
+        sticker_sound_registry: Default::default(),
         voice_send_pending: true,
         recording_meter: (),
         played_voice: [key.clone()].into(),
@@ -146,6 +148,8 @@ fn audio_reset_for_chat_cancels_and_clears_only_chat_playback_state() {
     assert!(audio.waveform_attempted.is_empty());
     assert!(audio.audio_errors.is_empty());
     assert!(audio.audio_registry.borrow().is_empty());
+    assert!(audio.sticker_sound_registry.borrow().is_empty());
+    assert!(audio.picker_preview_path.is_none());
     assert!(audio.playing_audio.is_none());
     assert!(audio.waveform_busy);
     assert!(audio.voice_send_pending);
@@ -291,9 +295,19 @@ fn attachment_summary_names_staged_files() {
     let names = ["a.jpg".to_owned(), "b.pdf".to_owned()];
     assert_eq!(attachment_summary(&names[..1], 1), "a.jpg");
     assert_eq!(attachment_summary(&names, 2), "a.jpg and 1 more");
+    assert_eq!(
+        attachment_summary(&["{more}.png".into()], 2),
+        "{more}.png and 1 more"
+    );
     // A clipboard image counts but has no file name.
     assert_eq!(attachment_summary(&names[..1], 2), "a.jpg and 1 more");
     assert_eq!(attachment_summary(&[], 1), "1 attachment ready");
+}
+
+#[test]
+fn group_details_count_participants() {
+    assert_eq!(group_detail(1), "Group · 1 participant");
+    assert_eq!(group_detail(2), "Group · 2 participants");
 }
 
 pub(super) fn grouping_message(
@@ -701,6 +715,120 @@ fn native_preference_changes_round_trip_through_existing_settings_json() {
 }
 
 #[test]
+#[ignore = "requires an isolated graphical process"]
+fn preference_coordination_propagates_and_persists_changes() {
+    use crate::native_preferences::PreferenceChange;
+    use relm4::ComponentController;
+
+    let data = tempfile::tempdir().expect("private fixture");
+    let dirs = AppDirs::under(data.path());
+    let _relm: RelmApp<Input> = RelmApp::new("dev.luminusos.ZapTide.PreferencesFixture");
+    relm4::main_application()
+        .register(None::<&gtk::gio::Cancellable>)
+        .expect("register fixture");
+    let (backend, _events, mut active_commands) = Backend::detached_with_commands();
+    TEST_BACKEND.with_borrow_mut(|slot| assert!(slot.replace(backend).is_none()));
+    let app = NativeApplication::builder().launch(Init { dirs: dirs.clone() });
+    let hidden_id = crate::account::AccountId(2);
+    let mut hidden = accounts::AccountSession::detached_for_tests(hidden_id);
+    let mut hidden_commands = hidden.backend.as_mut().unwrap().capture_commands();
+    app.state()
+        .get_mut()
+        .model
+        .accounts
+        .insert(hidden_id, hidden);
+
+    while active_commands.try_recv().is_ok() {}
+    while hidden_commands.try_recv().is_ok() {}
+
+    let model = &mut app.state().get_mut().model;
+    let account_path = model.active_dirs.account_settings_file();
+    let chat = "synthetic-preferences@s.whatsapp.net";
+    model.open_chat.active_chat = Some(chat.into());
+    model.apply_preference_change(PreferenceChange::SetLinkPreviews(false));
+    assert_eq!(model.status, gettext("Preferences saved"));
+    assert!(matches!(
+        active_commands.try_recv(),
+        Ok(crate::backend::Command::SetLinkPreviews(false))
+    ));
+    assert!(hidden_commands.try_recv().is_err());
+    let shared = crate::settings::Settings::load(&dirs.settings_file());
+    let account: crate::account::AccountSettings =
+        serde_json::from_slice(&std::fs::read(&account_path).unwrap()).unwrap();
+    assert!(!shared.link_previews);
+    assert!(!account.link_previews);
+    assert_eq!(shared.last_chat.as_deref(), Some(chat));
+    assert_eq!(account.last_chat.as_deref(), Some(chat));
+
+    model.apply_preference_change(PreferenceChange::SetMediaRetentionDays(30));
+    model.apply_preference_change(PreferenceChange::SetMediaRetention(true));
+    for commands in [&mut active_commands, &mut hidden_commands] {
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(crate::backend::Command::SetMediaRetention(None))
+        ));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(crate::backend::Command::SetMediaRetention(Some(30)))
+        ));
+    }
+    let shared = crate::settings::Settings::load(&dirs.settings_file());
+    assert!(shared.media_retention);
+    assert_eq!(shared.media_retention_days, 30);
+
+    let download_dir = data.path().join("downloads");
+    model.apply_preference_change(PreferenceChange::SetDownloadDirectory(Some(
+        download_dir.to_string_lossy().into_owned(),
+    )));
+    for commands in [&mut active_commands, &mut hidden_commands] {
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(crate::backend::Command::SetMediaDownloadDir(Some(path))) if path == download_dir
+        ));
+    }
+    assert_eq!(
+        crate::settings::Settings::load(&dirs.settings_file()).download_directory,
+        Some(download_dir)
+    );
+
+    let shared_before = std::fs::read(dirs.settings_file()).unwrap();
+    let account_before = std::fs::read(&account_path).unwrap();
+    model.apply_preference_change(PreferenceChange::SetDownloadDirectory(Some(
+        "relative/path".into(),
+    )));
+    assert_eq!(model.status, gettext("Preference value is invalid"));
+    assert_eq!(std::fs::read(dirs.settings_file()).unwrap(), shared_before);
+    assert_eq!(std::fs::read(&account_path).unwrap(), account_before);
+    assert!(active_commands.try_recv().is_err());
+    assert!(hidden_commands.try_recv().is_err());
+
+    let blocked = data.path().join("not-a-directory");
+    std::fs::write(&blocked, b"fixture").unwrap();
+    let shared_path = model.settings_path.clone();
+    model.settings_path = blocked.join("settings.json");
+    model.apply_preference_change(PreferenceChange::SetSendTyping(false));
+    assert_eq!(model.status, gettext("Could not save preferences"));
+    assert_eq!(std::fs::read(&account_path).unwrap(), account_before);
+
+    model.settings_path = shared_path;
+    let account_state = model.active_dirs.state.clone();
+    model.active_dirs.state = blocked.clone();
+    model.apply_preference_change(PreferenceChange::SetSendReadReceipts(false));
+    assert_eq!(model.status, gettext("Could not save preferences"));
+    let shared = crate::settings::Settings::load(&dirs.settings_file());
+    assert!(!shared.send_typing);
+    assert!(!shared.send_read_receipts);
+    assert_eq!(std::fs::read(&account_path).unwrap(), account_before);
+
+    model.active_dirs.state = account_state;
+    model.legacy_layout = true;
+    model.apply_preference_change(PreferenceChange::SetSendTyping(true));
+    assert_eq!(model.status, gettext("Preferences saved"));
+    assert!(crate::settings::Settings::load(&dirs.settings_file()).send_typing);
+    assert_eq!(std::fs::read(&account_path).unwrap(), account_before);
+}
+
+#[test]
 fn auto_download_requires_unfetched_idle_media_within_size_limit() {
     let media = crate::model::Media {
         mime: "image/jpeg".into(),
@@ -880,6 +1008,7 @@ fn attachment_send_waits_for_every_completion() {
         attachments: vec!["sent.png".into(), failed_path.clone()],
         failed_attachments: Vec::new(),
         clipboard_image: false,
+        hd: false,
         remaining: 2,
         failed: false,
     };
@@ -987,11 +1116,13 @@ fn reaction_summary_aggregates_counts_and_marks_our_reaction() {
             sender: "a".into(),
             from_me: true,
             emoji: "👍".into(),
+            count: None,
         },
         crate::model::Reaction {
             sender: "b".into(),
             from_me: false,
             emoji: "👍".into(),
+            count: None,
         },
     ];
 
@@ -1003,12 +1134,14 @@ fn reaction_summary_aggregates_counts_and_marks_our_reaction() {
             sender: "c".into(),
             from_me: false,
             emoji: "😂".into(),
+            count: None,
         },
     );
     reactions.push(crate::model::Reaction {
         sender: "d".into(),
         from_me: false,
         emoji: String::new(),
+        count: None,
     });
     assert_eq!(
         reaction_counts(&reactions),
@@ -1092,7 +1225,11 @@ fn plain_row(message: crate::model::Message, starred: bool) -> MessageRow<()> {
         collapsed: false,
         audio: None,
         audio_registry: Default::default(),
+        sticker_sound: None,
+        sticker_sound_registry: Default::default(),
         selected: None,
+        hd: None,
+        upload: None,
     }
 }
 
@@ -1181,7 +1318,7 @@ fn starred_indicator_sits_before_the_time_and_follows_the_star() {
 }
 
 /// Appends a row to a real list view and samples its opacity frame by frame.
-/// Run under a display: `xvfb-run -a cargo test arriving_row -- --ignored --nocapture`.
+/// Run under a display: `.github/tests/run-wayland cargo test arriving_row -- --ignored --nocapture`.
 #[test]
 #[ignore = "needs a display"]
 fn arriving_row_fades_in_on_first_bind() {
@@ -1460,4 +1597,142 @@ fn transcript_correlation_same_chat_reload_and_account_switch() {
     assert!(complete && !loading);
     assert!(requests.messages(true, None, false, false, &mut complete, &mut loading));
     assert!(!complete);
+}
+#[test]
+fn whatsapp_links_decode_text_and_require_a_valid_destination_or_message() {
+    use super::whatsapp_link::{WhatsAppLink, parse};
+
+    assert_eq!(
+        parse("whatsapp://send?phone=12025550137&text=Hello%20world%0A%F0%9F%91%8B"),
+        Some(WhatsAppLink {
+            phone: Some("12025550137".into()),
+            text: Some("Hello world\n👋".into()),
+        })
+    );
+    assert_eq!(
+        parse("whatsapp://send?text=Hello+world"),
+        Some(WhatsAppLink {
+            phone: None,
+            text: Some("Hello world".into()),
+        })
+    );
+    for link in [
+        "whatsapp://join?code=abc",
+        "https://example.com/send?text=hello",
+        "whatsapp://send",
+        "whatsapp://send?phone=not-a-phone&text=hello",
+        "whatsapp://send?phone=12025550137&phone=12025550138",
+        "whatsapp://send?text=hello%00world",
+    ] {
+        assert_eq!(parse(link), None, "{link}");
+    }
+}
+
+/// The tray, a relaunch and an opened link bring the window back. A click
+/// right after minimising, before Mutter marks the window suspended three
+/// seconds later, must bring it back too, here without the activation token a
+/// real tray host may send.
+#[test]
+#[ignore = "requires an isolated graphical process"]
+fn tray_relaunch_and_links_bring_the_window_back() {
+    use crate::native_tray::{TrayAction, TrayRequest};
+    use relm4::ComponentController;
+    use std::time::{Duration, Instant};
+
+    fn wait_until(mut ready: impl FnMut() -> bool, failure: &str) {
+        let context = gtk::glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready() {
+            assert!(Instant::now() < deadline, "{failure}");
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    let data = tempfile::tempdir().expect("private fixture");
+    let _relm: RelmApp<Input> = RelmApp::new("dev.luminusos.ZapTide.WindowFixture");
+    let gtk_app = relm4::main_application();
+    // As in `run`: GApplication reads its flags when registering.
+    install_activate_handler(&gtk_app);
+    install_link_open_handler(&gtk_app);
+    gtk_app
+        .register(None::<&gtk::gio::Cancellable>)
+        .expect("register fixture");
+    let (mut backend, _events) = Backend::detached();
+    let mut commands = backend.capture_commands();
+    TEST_BACKEND.with_borrow_mut(|slot| assert!(slot.replace(backend).is_none()));
+    let app = NativeApplication::builder().launch(Init {
+        dirs: AppDirs::under(data.path()),
+    });
+    let window = app.widget().clone();
+    gtk_app.add_window(&window);
+    let tray = |action| {
+        app.emit(Input::Tray(TrayRequest {
+            action,
+            activation_token: None,
+        }))
+    };
+
+    // Headless Mutter focuses a window only on request.
+    const TITLE: &str = "ZapTide Window Fixture";
+    window.set_title(Some(TITLE));
+    let focus = |failure: &str| {
+        wait_until(|| window.is_mapped(), failure);
+        if std::env::var_os("ZAPTIDE_TEST_PRIVATE_WAYLAND").is_some() {
+            crate::wayland_input(&["focus", TITLE]);
+        }
+        wait_until(|| window.is_active(), failure);
+    };
+
+    window.present();
+    focus("the window never got focus");
+    tray(TrayAction::ToggleWindow);
+    wait_until(|| !window.is_visible(), "the tray did not hide the window");
+    tray(TrayAction::ToggleWindow);
+    focus("the tray did not show the window");
+
+    window.minimize();
+    wait_until(|| !window.is_active(), "the minimised window kept focus");
+    tray(TrayAction::ToggleWindow);
+    wait_until(
+        || window.is_visible() && window.is_mapped() && !window.is_suspended(),
+        "the tray did not bring back the minimised window",
+    );
+    // GTK minimised a window mapped anew again, which Mutter reports only
+    // three seconds later.
+    let later = Instant::now() + Duration::from_secs(4);
+    wait_until(|| Instant::now() > later, "unreachable");
+    assert!(!window.is_suspended(), "the window was minimised again");
+
+    // Focus moved to another window, so the compositor may now map the
+    // window without focusing it.
+    let shown = || window.is_visible() && window.is_mapped();
+    window.set_visible(false);
+    wait_until(|| !window.is_mapped(), "the window was not hidden");
+    gtk_app.activate();
+    wait_until(shown, "relaunching did not show the window");
+
+    focus("the window did not receive focus before opening a link");
+    window.minimize();
+    wait_until(|| window.is_suspended(), "the window was not minimised");
+    gtk_app.open(
+        &[gtk::gio::File::for_uri("whatsapp://send?text=Hello+world")],
+        "",
+    );
+    wait_until(
+        || shown() && !window.is_suspended(),
+        "opening a link did not restore the minimised window",
+    );
+    let later = Instant::now() + Duration::from_secs(4);
+    wait_until(|| Instant::now() > later, "unreachable");
+    assert!(!window.is_suspended(), "the window was minimised again");
+    wait_until(
+        || {
+            matches!(
+                commands.try_recv(),
+                Ok(crate::backend::Command::SaveSharedLink(uri, _)) if uri.contains("Hello")
+            )
+        },
+        "the opened link was not saved",
+    );
 }

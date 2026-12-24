@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -17,9 +17,44 @@ mod read_sync;
 mod worker;
 #[cfg(test)]
 pub(crate) use worker::SdkEvents;
+pub(crate) use worker::extract_channel_invite_code;
 
 /// Maximum backend events applied in one native main-context turn.
 pub const EVENT_BATCH_LIMIT: usize = 256;
+
+/// A result for one operation. A batch has one result per requested member,
+/// and creation batches also have one result for the definition.
+/// The list is absent if creation ended before an identifier was allocated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListBatchResult {
+    pub batch_id: u64,
+    pub list: Option<String>,
+    pub operation: ListBatchOperation,
+    pub status: ListBatchStatus,
+}
+
+/// The position is the index in the corresponding input vector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListBatchOperation {
+    Create,
+    Rename,
+    Member {
+        index: usize,
+        kind: crate::model::ListChangeKind,
+        chat: ChatId,
+    },
+}
+
+/// A settled result is based on the same guarded projection as single writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListBatchStatus {
+    Settled(crate::model::ListChangeOutcome),
+    /// No write for this operation was handed to the connection.
+    NotAttempted,
+    /// The request was handed off, but the projection did not confirm it.
+    /// A write can still have reached the server.
+    Unconfirmed,
+}
 
 /// Delivers a backend event notification to the application shell.
 pub trait Wake: Send + Sync {
@@ -178,6 +213,49 @@ pub struct ProfileEdit {
     pub picture: PictureEdit,
 }
 
+/// Changes to an owned or administered WhatsApp channel.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChannelEdit {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub picture: PictureEdit,
+}
+
+/// Fetched metadata for a WhatsApp channel (`@newsletter`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelMetadataEntry {
+    pub id: ChatId,
+    pub name: String,
+    pub info: crate::model::ChannelInfo,
+    pub muted: Option<bool>,
+}
+
+/// One parsed channel post from `newsletter().get_messages`.
+#[derive(Clone, Debug)]
+pub struct FetchedChannelPost {
+    pub id: String,
+    pub server_id: u64,
+    pub timestamp: i64,
+    pub from_me: bool,
+    pub sender_name: Option<String>,
+    pub content: Content,
+    pub edited: bool,
+    pub forwarded: bool,
+    pub mentions: Vec<String>,
+    pub thumbnail: Option<Vec<u8>>,
+    pub raw: Option<Vec<u8>>,
+    pub reactions: Vec<(String, u64)>,
+    pub poll_tallies: Vec<([u8; 32], u64)>,
+}
+
+/// This account's own reaction or poll selection on a channel post.
+#[derive(Clone, Debug)]
+pub struct FetchedChannelAddOn {
+    pub server_id: u64,
+    pub reaction: Option<String>,
+    pub poll_hashes: Option<Vec<[u8; 32]>>,
+}
+
 /// What a cleanup run removed. The archive forgets those files afterwards.
 #[derive(Clone, Debug)]
 pub struct MediaSwept {
@@ -208,8 +286,61 @@ impl Completion {
     }
 }
 
+/// How the SDK's request for a fresh list snapshot ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListRecoveryVerdict {
+    /// The snapshot was applied and the projection is verified.
+    Complete,
+    /// The request ran but did not leave the lists verified.
+    Incomplete,
+    /// The server refuses the collection.
+    Refused,
+    /// The worker rejected the request before calling the SDK.
+    NotAdmitted,
+    /// The SDK found the projection already `Synced` or `Partial` under its
+    /// reservation and sent no request.
+    NotNeeded,
+    /// The connection the request was bound to retired. Pages already
+    /// committed may still replay.
+    Stale,
+    /// The SDK reported a retryable collection: the reservation expired, or
+    /// decode keys were missing. The report does not tell them apart.
+    Retryable,
+    /// The SDK reported a disconnect. The collection may already be reset.
+    NotConnected,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListRefreshOutcome {
+    Synced,
+    Unavailable,
+    Failed,
+}
+
 #[derive(Clone, Debug)]
 pub enum Done {
+    /// An attachment was held back: its video could not be converted, or its
+    /// metadata could not be removed.
+    AttachmentRefused {
+        converting: bool,
+    },
+    UploadStarted {
+        row: Box<Message>,
+    },
+    UploadProgress {
+        chat: ChatId,
+        id: String,
+        percent: u8,
+    },
+    UploadEnded {
+        chat: ChatId,
+        id: String,
+    },
+    ArchivedFinished {
+        chat: ChatId,
+        success: bool,
+    },
     /// Internal uploaded attachment ready for archiving and sending.
     Outbound {
         chat: ChatId,
@@ -264,6 +395,43 @@ pub enum Done {
         destination: PathBuf,
         result: Result<PathBuf, DownloadFailure>,
     },
+    /// Downloaded sound of a sticker. The image keeps its own `Downloaded`
+    /// result; this only fills the sticker's nested audio path.
+    StickerAudioDownloaded {
+        chat: ChatId,
+        id: String,
+        raw_fingerprint: [u8; 32],
+        destination: PathBuf,
+        result: Result<PathBuf, DownloadFailure>,
+    },
+    /// Downloaded photo or video of a status update. The path is promoted
+    /// into the media cache and recorded in the status store.
+    StatusDownloaded {
+        sender: String,
+        id: String,
+        raw_fingerprint: [u8; 32],
+        destination: PathBuf,
+        result: Result<PathBuf, DownloadFailure>,
+    },
+    /// A status round trip ended. Failures surface through `Event::Error`;
+    /// the store already reflects successful posts, revokes and reactions.
+    StatusFinished {
+        op: StatusOp,
+        sender: String,
+        id: String,
+        error: Option<String>,
+    },
+    /// A posted status update ready to join our thread. The worker records
+    /// it with its recipients so revokes reach the same audience.
+    StatusPosted {
+        sender: String,
+        id: String,
+        raw: Vec<u8>,
+        content: Content,
+        thumbnail: Option<Vec<u8>>,
+        background: Option<u32>,
+        recipients: Vec<String>,
+    },
     ReceiptsPrivacy {
         disabled: bool,
     },
@@ -278,6 +446,7 @@ pub enum Done {
         result: Result<CreatedPoll, String>,
     },
     PollVoted {
+        subscription: Option<Weak<()>>,
         chat: ChatId,
         message: String,
         choices: Vec<usize>,
@@ -337,12 +506,72 @@ pub enum Done {
         names: Vec<(ChatId, String)>,
         requested: Option<ChatId>,
     },
+    NewsletterMetadata {
+        entries: Vec<ChannelMetadataEntry>,
+        requested: Option<ChatId>,
+        list_succeeded: bool,
+    },
+    ChannelReacted {
+        subscription: Weak<()>,
+        chat: ChatId,
+        message: String,
+        emoji: String,
+        accepted: bool,
+    },
+    ChannelHistoryFetched {
+        subscription: Weak<()>,
+        chat: ChatId,
+        posts: Vec<FetchedChannelPost>,
+        addons: Vec<FetchedChannelAddOn>,
+        has_more: bool,
+        older: Option<(u64, PageKey)>,
+    },
+    ChannelHistoryFailed {
+        subscription: Weak<()>,
+        chat: ChatId,
+        older: Option<(u64, PageKey)>,
+        error: String,
+    },
+    ChannelInvitePreviewed {
+        request: u64,
+        result: Result<ChannelMetadataEntry, String>,
+    },
+    ChannelFollowed {
+        subscription: Weak<()>,
+        chat: ChatId,
+        result: Result<ChannelMetadataEntry, String>,
+    },
+    ChannelUnfollowed {
+        subscription: Weak<()>,
+        chat: ChatId,
+        result: Result<(), String>,
+    },
+    ChannelCreated {
+        result: Result<ChannelMetadataEntry, String>,
+    },
+    ChannelUpdated {
+        subscription: Weak<()>,
+        chat: ChatId,
+        picture_changed: bool,
+        result: Result<ChannelMetadataEntry, String>,
+    },
+    ChannelDeleted {
+        subscription: Weak<()>,
+        chat: ChatId,
+        result: Result<(), String>,
+    },
+    ChannelLiveSubscribed {
+        subscription: Weak<()>,
+        chat: ChatId,
+        duration_secs: u64,
+    },
     /// Subjects of every group this account participates in.
     GroupNames {
         names: Vec<(ChatId, String)>,
     },
     /// Internal completion of an edit request.
     Edited {
+        subscription: Option<Weak<()>>,
         chat: ChatId,
         id: String,
         success: bool,
@@ -366,6 +595,12 @@ pub enum Done {
     },
     /// Internal number-lookup failure; never treat an API error as registration.
     ContactCheckFailed {},
+    LinkPhoneChecked {
+        phone: String,
+        request: u64,
+        status: LinkPhoneStatus,
+        lid: Option<String>,
+    },
     /// Internal send result.
     Sent {
         chat: ChatId,
@@ -407,6 +642,11 @@ pub enum Done {
         request: u64,
         reconcile: bool,
     },
+    /// Internal end of the snapshot request that recovers the lists.
+    ListRecoveryFinished {
+        token: u64,
+        verdict: ListRecoveryVerdict,
+    },
     /// Internal account about-text result.
     MeInfo {
         about: Option<String>,
@@ -433,10 +673,52 @@ pub enum Done {
     },
 }
 
+/// A status round trip: posting, revoking, reacting, replying, muting,
+/// or marking an update viewed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusOp {
+    Posted,
+    Revoked,
+    Reacted,
+    Replied,
+    Muted,
+    Viewed,
+}
+pub(crate) const ARCHIVE_LOCAL_FAILED: &str = "archive-local-failed";
+pub(crate) const ARCHIVE_REMOTE_UNCERTAIN: &str = "archive-remote-uncertain";
+
 impl Done {
+    fn subscription_expired(&self) -> bool {
+        match self {
+            Self::Edited {
+                subscription: Some(subscription),
+                ..
+            }
+            | Self::PollVoted {
+                subscription: Some(subscription),
+                ..
+            }
+            | Self::ChannelReacted { subscription, .. }
+            | Self::ChannelHistoryFetched { subscription, .. }
+            | Self::ChannelHistoryFailed { subscription, .. }
+            | Self::ChannelFollowed { subscription, .. }
+            | Self::ChannelUnfollowed { subscription, .. }
+            | Self::ChannelUpdated { subscription, .. }
+            | Self::ChannelDeleted { subscription, .. }
+            | Self::ChannelLiveSubscribed { subscription, .. } => subscription.upgrade().is_none(),
+            _ => false,
+        }
+    }
+
     fn discard(self) {
         match self {
             Self::Downloaded {
+                result: Ok(path), ..
+            }
+            | Self::StickerAudioDownloaded {
+                result: Ok(path), ..
+            }
+            | Self::StatusDownloaded {
                 result: Ok(path), ..
             } => {
                 let _ = std::fs::remove_file(path);
@@ -455,6 +737,9 @@ impl Done {
 #[derive(Clone, Debug)]
 pub enum Command {
     Completed(Completion),
+    SaveSharedLink(String, u64),
+    LoadSharedLinks,
+    RemoveSharedLink(usize, String),
     /// Deletes downloaded attachments older than this many days; `None`
     /// keeps them.
     SetMediaRetention(Option<u32>),
@@ -618,6 +903,8 @@ pub enum Command {
         chat: ChatId,
         paths: Vec<PathBuf>,
         documents: std::collections::HashSet<PathBuf>,
+        /// Send photos and videos at the larger size.
+        hd: bool,
         caption: Option<String>,
         quoting: Option<String>,
         mentions: Vec<String>,
@@ -669,6 +956,10 @@ pub enum Command {
         first_name: Option<String>,
         to_phone: bool,
     },
+    CheckLinkPhone {
+        phone: String,
+        request: u64,
+    },
 
     /// Loads recent and saved stickers for the picker.
     RecentStickers,
@@ -681,7 +972,92 @@ pub enum Command {
         message: String,
         emoji: String,
     },
+    /// Posts a text status update to `audience`.
+    SendStatusText {
+        text: String,
+        background: u32,
+        audience: crate::model::status::StatusAudience,
+    },
+    /// Posts a photo status update from a local file to `audience`.
+    SendStatusImage {
+        path: PathBuf,
+        caption: Option<String>,
+        audience: crate::model::status::StatusAudience,
+    },
+    /// Posts a video status update from a local file to `audience`.
+    SendStatusVideo {
+        path: PathBuf,
+        caption: Option<String>,
+        audience: crate::model::status::StatusAudience,
+    },
+    /// Reacts to someone's status update with one emoji.
+    ReactStatus {
+        sender: String,
+        id: String,
+        emoji: String,
+    },
+    /// Replies to someone's status update with text in their direct chat.
+    ReplyStatus {
+        sender: String,
+        id: String,
+        text: String,
+    },
+    /// Deletes one of our posted status updates for everyone.
+    RevokeStatus {
+        id: String,
+    },
+    /// Mutes or unmutes a sender's status updates across devices.
+    MuteStatus {
+        sender: String,
+        muted: bool,
+    },
+    /// Marks someone's status update viewed, telling them it was seen.
+    MarkStatusViewed {
+        sender: String,
+        id: String,
+        /// False when read receipts are off: seen here, not reported.
+        receipts: bool,
+    },
+    /// Remembers who new status updates are shared with.
+    SetStatusPrivacy(crate::model::status::StatusPrivacy),
+    /// Downloads a status photo or video into the media cache.
+    DownloadStatus {
+        sender: String,
+        id: String,
+    },
+    /// Looks up a channel from its invite code or link before following.
+    PreviewChannelInvite {
+        invite: String,
+        request: u64,
+    },
+    /// Subscribes to a WhatsApp channel (`@newsletter`).
+    FollowChannel {
+        chat: ChatId,
+    },
+    /// Unsubscribes from a WhatsApp channel (`@newsletter`).
+    UnfollowChannel {
+        chat: ChatId,
+    },
+    /// Creates a new WhatsApp channel owned by this account.
+    CreateChannel {
+        name: String,
+        description: Option<String>,
+        picture: Option<PathBuf>,
+    },
+    /// Updates an owned or administered channel's name, description or picture.
+    UpdateChannel {
+        chat: ChatId,
+        edit: ChannelEdit,
+    },
+    /// Permanently deletes an owned channel.
+    DeleteChannel {
+        chat: ChatId,
+    },
     SetArchived(ChatId, bool),
+    AcknowledgeArchiveUncertainty {
+        chat: ChatId,
+        token: String,
+    },
     SetPinned(ChatId, bool),
     /// Adds one chat to one existing, editable custom list.
     /// The displayed name is for feedback, not destination validation.
@@ -697,15 +1073,71 @@ pub enum Command {
         list: String,
         list_name: String,
     },
+    /// Changes memberships independently. Each requested chat reports its own
+    /// `CustomListChange` outcome; no atomicity is implied.
+    EditListMembers {
+        list: String,
+        list_name: String,
+        add: Vec<ChatId>,
+        remove: Vec<ChatId>,
+    },
+    /// The caller supplies a batch ID and receives results on this private,
+    /// account-scoped channel. Add and remove indices start at zero separately.
+    /// Unresolved writes stay pending until confirmed or invalidated.
+    EditListMembersBatch {
+        batch_id: u64,
+        list: String,
+        list_name: String,
+        add: Vec<ChatId>,
+        remove: Vec<ChatId>,
+        results: mpsc::UnboundedSender<ListBatchResult>,
+    },
     /// Deletes an editable custom list if its stored name matches the confirmation.
     DeleteList {
         list: String,
         list_name: String,
         confirmed_name: Option<String>,
     },
+    /// Creates an editable custom list and, when `then_add` is set, adds that
+    /// chat once the committed projection shows the new list. `color` is a
+    /// palette index; `None` lets the worker allocate the least used one.
+    CreateList {
+        name: String,
+        color: Option<i32>,
+        then_add: Option<ChatId>,
+    },
+    /// Creates the definition before starting independently confirmed additions.
+    /// If creation cannot be confirmed, the members are reported as not attempted.
+    CreateListBatch {
+        batch_id: u64,
+        name: String,
+        color: Option<i32>,
+        members: Vec<ChatId>,
+        results: mpsc::UnboundedSender<ListBatchResult>,
+    },
+    /// Renames an editable list whose current name matches the one shown.
+    /// `color` replaces the list's palette index; `None` keeps the stored one.
+    RenameList {
+        list: String,
+        list_name: String,
+        expected_name: Option<String>,
+        name: String,
+        color: Option<i32>,
+    },
+    /// Renames or recolours a list and reports one result on the caller's
+    /// account-scoped channel, including when the connection is invalidated.
+    RenameListBatch {
+        batch_id: u64,
+        list: String,
+        list_name: String,
+        expected_name: Option<String>,
+        name: String,
+        color: Option<i32>,
+        results: mpsc::UnboundedSender<ListBatchResult>,
+    },
     /// Rereads this account's committed list projection without network I/O.
     RefreshCustomLists {
-        reply: mpsc::Sender<bool>,
+        reply: mpsc::Sender<ListRefreshOutcome>,
     },
     /// Detaches pending UI feedback when this account leaves the screen.
     ForgetPendingListChanges,
@@ -801,8 +1233,23 @@ pub enum DownloadFailure {
     Other(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkPhoneStatus {
+    Registered,
+    NotRegistered,
+    Uncertain,
+}
+
 #[derive(Debug)]
 pub enum Event {
+    SharedLinkSaved {
+        uri: String,
+        request: u64,
+        saved: bool,
+    },
+    SharedLinksLoaded {
+        links: Option<Vec<String>>,
+    },
     /// Whether this archive has a previously authenticated account identity.
     AccountKnown(bool),
     /// The phone changed this account's link-preview setting.
@@ -830,6 +1277,9 @@ pub enum Event {
     Chats(Vec<Chat>),
     /// `None` means the account's list baseline is unknown.
     CustomLists(Option<Vec<crate::model::CustomChatList>>),
+    /// The worker is fetching the account's lists from WhatsApp, or is about
+    /// to. Only meaningful while the catalogue is unknown.
+    CustomListsUpdating(bool),
     /// A request to change a list's chats ended. `list_name` is the name the
     /// request carried, kept for feedback after the list may be gone.
     CustomListChange {
@@ -843,6 +1293,22 @@ pub enum Event {
     CustomListDeletion {
         list: String,
         list_name: Option<String>,
+        outcome: crate::model::ListChangeOutcome,
+    },
+    /// A creation request ended. `chat` and `added` are set when the request
+    /// also asked to add that chat; `added` stays `None` if it was never sent.
+    CustomListCreation {
+        list: String,
+        list_name: String,
+        outcome: crate::model::ListChangeOutcome,
+        chat: Option<ChatId>,
+        added: Option<crate::model::ListChangeOutcome>,
+    },
+    /// A rename ended. The original display name is available even after removal.
+    CustomListRename {
+        list: String,
+        list_name: String,
+        name: String,
         outcome: crate::model::ListChangeOutcome,
     },
     ChatIdentity {
@@ -919,6 +1385,31 @@ pub enum Event {
         chat: ChatId,
         id: String,
     },
+    /// A photo in the transcript has a high definition copy.
+    HdCopy {
+        chat: ChatId,
+        message: String,
+        copy: crate::model::HdCopy,
+    },
+    /// The high definition copy of an incoming photo just arrived.
+    HdArrived {
+        chat: ChatId,
+        id: String,
+    },
+    /// A file being sent, shown before it has been uploaded.
+    UploadStarted {
+        row: Box<Message>,
+    },
+    UploadProgress {
+        chat: ChatId,
+        id: String,
+        percent: u8,
+    },
+    /// The preview goes away: the real message arrived or the send failed.
+    UploadEnded {
+        chat: ChatId,
+        id: String,
+    },
     /// A chat was deleted here or on another device, and is now gone from
     /// the list; it reappears on its own next activity.
     ChatDeleted(ChatId),
@@ -960,11 +1451,59 @@ pub enum Event {
         saved: Vec<PathBuf>,
         packs: Vec<StickerPack>,
         recent: Vec<PathBuf>,
+        /// Stickers marked as favorites on the phone, synced over app state.
+        favorites: Vec<PathBuf>,
     },
     Media {
         chat: ChatId,
         message: String,
         result: Result<PathBuf, DownloadFailure>,
+    },
+    /// Status threads snapshot, own thread first when present. Emitted
+    /// whenever the live store changes. Live updates are mirrored in the
+    /// encrypted archive so they survive a restart, and expire after 24 hours.
+    Statuses(Vec<crate::model::status::StatusThread>),
+    /// Ids saved to (true) or removed from the account's address book.
+    AddressBook(Vec<(String, bool)>),
+    /// Who new status updates are shared with: the choice saved here, else
+    /// the phone's.
+    StatusPrivacy(crate::model::status::StatusPrivacy),
+    /// A status photo or video landed in the media cache.
+    StatusMedia {
+        sender: String,
+        id: String,
+        result: Result<PathBuf, DownloadFailure>,
+    },
+    /// A status round trip ended; failures also surface through `Error`.
+    StatusFinished {
+        op: StatusOp,
+        sender: String,
+        id: String,
+        success: bool,
+    },
+    /// Preview of a channel resolved from an invite link or code.
+    ChannelInvitePreview {
+        request: u64,
+        result: Result<Box<Chat>, String>,
+    },
+    ChannelFollowed {
+        chat: ChatId,
+        error: Option<String>,
+    },
+    ChannelUnfollowed {
+        chat: ChatId,
+        error: Option<String>,
+    },
+    ChannelCreated {
+        result: Result<ChatId, String>,
+    },
+    ChannelUpdated {
+        chat: ChatId,
+        error: Option<String>,
+    },
+    ChannelDeleted {
+        chat: ChatId,
+        error: Option<String>,
     },
     /// Link-time history sync state.
     Syncing(bool),
@@ -982,6 +1521,11 @@ pub enum Event {
     ContactReady {
         id: String,
         name: Option<String>,
+    },
+    LinkPhoneChecked {
+        phone: String,
+        request: u64,
+        status: LinkPhoneStatus,
     },
     /// The call in progress, whenever its state changes. A finished call is
     /// reported once more and then forgotten.
@@ -1093,10 +1637,41 @@ impl Backend {
         (backend, signals)
     }
 
+    #[cfg(test)]
+    pub(crate) fn spawn_shared_link_fixture(
+        dirs: AppDirs,
+        path: std::path::PathBuf,
+        waker: impl Wake + 'static,
+        chats: Vec<Chat>,
+    ) -> Self {
+        Self::spawn_with(move |events, commands, inbox| {
+            worker::run_shared_link_fixture(
+                dirs,
+                path,
+                events,
+                commands,
+                inbox,
+                Arc::new(waker),
+                chats,
+            )
+        })
+        .expect("spawn shared link fixture")
+    }
+
     /// Creates a disconnected backend and event sender for tests and demos.
     #[cfg(any(test, feature = "demo"))]
     pub fn detached() -> (Self, std::sync::mpsc::Sender<Event>) {
-        let (command_tx, _command_rx) = mpsc::unbounded_channel();
+        let (backend, events, _) = Self::detached_with_commands();
+        (backend, events)
+    }
+
+    #[cfg(any(test, feature = "demo"))]
+    pub(crate) fn detached_with_commands() -> (
+        Self,
+        std::sync::mpsc::Sender<Event>,
+        mpsc::UnboundedReceiver<Command>,
+    ) {
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = std::sync::mpsc::channel();
         (
             Self {
@@ -1106,6 +1681,7 @@ impl Backend {
                 thread: None,
             },
             event_tx,
+            command_rx,
         )
     }
 
@@ -1115,6 +1691,19 @@ impl Backend {
         {
             completion.done.discard();
         }
+    }
+
+    pub(crate) fn send_shared_link(
+        &self,
+        uri: String,
+        request: u64,
+    ) -> std::result::Result<(), String> {
+        self.commands
+            .send(Command::SaveSharedLink(uri, request))
+            .map_err(|error| match error.0 {
+                Command::SaveSharedLink(uri, _) => uri,
+                _ => unreachable!(),
+            })
     }
 
     pub(crate) fn send_avatar_preview(&self, id: String, request: u64) -> bool {

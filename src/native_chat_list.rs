@@ -52,9 +52,6 @@ pub struct ChatListFilters {
     pub pinned_only: bool,
     pub private_only: bool,
     pub groups_only: bool,
-    /// Show the channels tab: channels only, archived or not. When false,
-    /// channels never appear in the chat sections.
-    pub channels: bool,
     pub archive: ArchiveFilter,
     pub muted: MutedFilter,
 }
@@ -80,14 +77,19 @@ impl ChatListProjection {
         self.replace_shared_snapshot(chats.into_iter().map(Rc::new));
     }
 
-    /// Replaces the snapshot using chats shared with the caller.
+    /// Replaces the snapshot using chats shared with the caller. Channels
+    /// belong to Updates and are never selectable in the chat list.
     pub fn replace_shared_snapshot(&mut self, chats: impl IntoIterator<Item = Rc<Chat>>) {
         self.chats.clear();
+        let chats = chats.into_iter();
         // Scanning the growing list per chat would make a 10k snapshot
         // replacement quadratic.
         let mut positions: std::collections::HashMap<ChatId, usize> =
-            std::collections::HashMap::new();
+            std::collections::HashMap::with_capacity(chats.size_hint().0);
         for chat in chats {
+            if chat.is_channel() {
+                continue;
+            }
             match positions.get(&chat.id) {
                 Some(&index) => self.chats[index] = chat,
                 None => {
@@ -131,8 +133,8 @@ impl ChatListProjection {
             .is_some_and(|members| members.is_empty())
     }
 
-    /// Iterates visible chats in snapshot order. Locked chats are always
-    /// excluded from this normal chat-list projection.
+    /// Iterates visible chats in snapshot order. Locked chats and channels are
+    /// always excluded from this normal chat-list projection.
     pub fn visible(&self) -> impl Iterator<Item = &Chat> {
         let terms: Vec<String> = self
             .query
@@ -151,12 +153,10 @@ impl ChatListProjection {
                 && (!self.filters.pinned_only || chat.pinned)
                 && (!self.filters.private_only || chat.kind == crate::model::ChatKind::Direct)
                 && (!self.filters.groups_only || chat.kind == crate::model::ChatKind::Group)
-                && crate::model::ChatKind::is_channel_id(&chat.id) == self.filters.channels
-                && (self.filters.channels
-                    || match self.filters.archive {
-                        ArchiveFilter::Exclude => !chat.archived,
-                        ArchiveFilter::Only => chat.archived,
-                    })
+                && match self.filters.archive {
+                    ArchiveFilter::Exclude => !chat.archived,
+                    ArchiveFilter::Only => chat.archived,
+                }
                 && match self.filters.muted {
                     MutedFilter::All => true,
                     MutedFilter::Only => chat.muted(now),
@@ -168,6 +168,9 @@ impl ChatListProjection {
     /// filtered out or visible.
     pub fn select(&mut self, id: impl Into<ChatId>) -> bool {
         let id = id.into();
+        if self.selected_id.as_ref() == Some(&id) {
+            return true;
+        }
         if self.chats.iter().any(|chat| chat.id == id) {
             self.selected_id = Some(id);
             true
@@ -205,14 +208,26 @@ fn terms_match(chat: &Chat, terms: &[String]) -> bool {
     if terms.is_empty() {
         return true;
     }
-    let name = chat.name.to_lowercase();
-    let summary = chat
-        .last
-        .as_ref()
-        .map_or_else(String::new, |message| message.summary.to_lowercase());
-    terms
-        .iter()
-        .all(|term| name.contains(term) || summary.contains(term))
+    // Bound the sliding scan for long names and preserve Unicode lowercasing.
+    let lowercase_name =
+        (chat.name.len() > 64 || !chat.name.is_ascii()).then(|| chat.name.to_lowercase());
+    let mut summary = None;
+    terms.iter().all(|term| {
+        let in_name = match &lowercase_name {
+            Some(name) => name.contains(term),
+            None => chat
+                .name
+                .as_bytes()
+                .windows(term.len())
+                .any(|part| part.eq_ignore_ascii_case(term.as_bytes())),
+        };
+        in_name
+            || chat.last.as_ref().is_some_and(|message| {
+                summary
+                    .get_or_insert_with(|| message.summary.to_lowercase())
+                    .contains(term)
+            })
+    })
 }
 
 #[cfg(test)]
@@ -286,6 +301,31 @@ mod tests {
     }
 
     #[test]
+    fn archived_search_combines_name_substrings_and_unicode_message_terms() {
+        let mut chat = chat("one", "Ana Martins");
+        chat.archived = true;
+        chat.last = Some(LastMessage {
+            from_me: false,
+            sender: "one".into(),
+            sender_name: None,
+            summary: "Reunião ÀS oito".into(),
+            status: Default::default(),
+        });
+        let mut projection = projection([chat.clone()]);
+        projection.set_filters(ChatListFilters {
+            archive: ArchiveFilter::Only,
+            ..Default::default()
+        });
+        projection.set_query("  ARti  reunião às ");
+        assert_eq!(ids(&projection), ["one"]);
+        chat.name = "Ana Mártins".into();
+        projection.replace_snapshot([chat]);
+        assert!(ids(&projection).is_empty());
+        projection.set_query("MÁRTI OITO");
+        assert_eq!(ids(&projection), ["one"]);
+    }
+
+    #[test]
     fn pinned_chats_lead_in_pin_order_and_the_rest_keep_activity_order() {
         let mut old_pin = chat("old-pin", "Old pin");
         old_pin.pinned = true;
@@ -352,35 +392,6 @@ mod tests {
     }
 
     #[test]
-    fn channels_live_only_in_their_own_tab() {
-        let mut archived_channel = chat("2@newsletter", "Archived channel");
-        archived_channel.archived = true;
-        let mut projection = projection([
-            chat("one@s.whatsapp.net", "Private"),
-            chat("123@g.us", "Group"),
-            chat("1@newsletter", "Channel"),
-            archived_channel,
-            chat("9@broadcast", "Broadcast list"),
-        ]);
-        assert_eq!(
-            ids(&projection),
-            ["one@s.whatsapp.net", "123@g.us", "9@broadcast"]
-        );
-        projection.set_filters(ChatListFilters {
-            archive: ArchiveFilter::Only,
-            ..Default::default()
-        });
-        assert!(ids(&projection).is_empty());
-        projection.set_filters(ChatListFilters {
-            channels: true,
-            ..Default::default()
-        });
-        assert_eq!(ids(&projection), ["1@newsletter", "2@newsletter"]);
-        projection.set_query("archived");
-        assert_eq!(ids(&projection), ["2@newsletter"]);
-    }
-
-    #[test]
     fn chat_kind_filter_maps_to_projection_flags() {
         let cases = [
             (ChatKindFilter::All, false, false),
@@ -425,8 +436,10 @@ mod tests {
         assert_eq!(projection.selected_chat().unwrap().name, "Updated Two");
 
         projection.set_query("no match");
+        assert!(projection.select("two"));
         assert_eq!(projection.selected_id(), Some("two"));
         projection.replace_snapshot([one]);
+        assert!(!projection.select("two"));
         assert_eq!(projection.selected_id(), None);
     }
 
@@ -529,5 +542,27 @@ mod tests {
             projection.visible().next().unwrap(),
             replacement.as_ref()
         ));
+    }
+
+    #[test]
+    fn channels_stay_out_of_chat_and_archive_projections() {
+        let mut archived_channel = chat("99@newsletter", "Archived Channel");
+        archived_channel.archived = true;
+        let mut projection = projection([
+            chat("one@s.whatsapp.net", "One"),
+            chat("42@newsletter", "News Channel"),
+            archived_channel,
+        ]);
+        assert_eq!(ids(&projection), ["one@s.whatsapp.net"]);
+        assert!(projection.select("one@s.whatsapp.net"));
+        assert!(!projection.select("42@newsletter"));
+        assert_eq!(projection.selected_id(), Some("one@s.whatsapp.net"));
+
+        projection.set_filters(ChatListFilters {
+            archive: ArchiveFilter::Only,
+            ..Default::default()
+        });
+        assert!(ids(&projection).is_empty());
+        assert!(!projection.select("99@newsletter"));
     }
 }

@@ -22,7 +22,9 @@ pub(super) struct AccountSession {
     pub(super) syncing: bool,
     pub(super) chat_snapshots: Vec<std::rc::Rc<crate::model::Chat>>,
     pub(super) custom_lists: Option<Vec<crate::model::CustomChatList>>,
+    pub(super) lists_updating: bool,
     pub(super) contacts: std::collections::HashMap<String, crate::model::Contact>,
+    pub(super) address_book: std::collections::HashSet<String>,
     pub(super) avatars: std::collections::HashMap<String, std::path::PathBuf>,
     pub(super) avatar_requests: std::collections::HashSet<String>,
     pub(super) drafts: std::collections::HashMap<String, String>,
@@ -30,6 +32,11 @@ pub(super) struct AccountSession {
     pub(super) sticker_packs: Vec<crate::model::StickerPack>,
     pub(super) recent_stickers: Vec<std::path::PathBuf>,
     pub(super) favorite_stickers: Vec<std::path::PathBuf>,
+    pub(super) phone_favorite_stickers: Vec<std::path::PathBuf>,
+    /// The latest status snapshot, so a hidden account's updates are on
+    /// screen the moment it becomes active.
+    pub(super) status_threads: Vec<crate::model::status::StatusThread>,
+    pub(super) status_privacy: crate::model::status::StatusPrivacy,
 }
 
 impl AccountSession {
@@ -57,7 +64,9 @@ impl AccountSession {
             syncing: false,
             chat_snapshots: Vec::new(),
             custom_lists: None,
+            lists_updating: false,
             contacts: Default::default(),
+            address_book: Default::default(),
             avatars: Default::default(),
             avatar_requests: Default::default(),
             drafts: Default::default(),
@@ -65,6 +74,9 @@ impl AccountSession {
             sticker_packs: Vec::new(),
             recent_stickers: Vec::new(),
             favorite_stickers: Vec::new(),
+            phone_favorite_stickers: Vec::new(),
+            status_threads: Vec::new(),
+            status_privacy: Default::default(),
         }
     }
 
@@ -130,77 +142,6 @@ impl NativeApplication {
         }
     }
 
-    /// Applies one edited preference and saves it, reporting what happened.
-    pub(super) fn apply_preference_change(
-        &mut self,
-        change: crate::native_preferences::PreferenceChange,
-    ) {
-        if let crate::native_preferences::PreferenceChange::SetLinkPreviews(enabled) = change
-            && let Some(backend) = &self.backend
-        {
-            backend.send(crate::backend::Command::SetLinkPreviews(enabled));
-        }
-        let retention_changed = matches!(
-            change.settings_field(),
-            crate::native_preferences::SettingsField::MediaRetention
-                | crate::native_preferences::SettingsField::MediaRetentionDays
-        );
-        let download_dir_changed =
-            change.settings_field() == crate::native_preferences::SettingsField::DownloadDirectory;
-        if change.apply(&mut self.settings).is_ok() {
-            if retention_changed {
-                self.sync_media_retention();
-            }
-            if download_dir_changed {
-                self.sync_media_download_dir();
-            }
-            if self.save_settings().is_err() {
-                self.status = gettext("Could not save preferences");
-                self.toast(&gettext("Could not save preferences"));
-            } else {
-                self.status = gettext("Preferences saved");
-            }
-        } else {
-            self.status = gettext("Preference value is invalid");
-            self.toast(&gettext("Preference value is invalid"));
-        }
-    }
-
-    /// Every account cleans up its own downloads under the one shared setting.
-    pub(super) fn sync_media_retention(&self) {
-        let days = self.settings.active_media_retention();
-        let hidden = self
-            .accounts
-            .values()
-            .filter_map(|session| session.backend.as_ref());
-        for backend in self.backend.iter().chain(hidden) {
-            backend.send(crate::backend::Command::SetMediaRetention(days));
-        }
-    }
-
-    /// Every account downloads into the one shared, user-chosen folder.
-    pub(super) fn sync_media_download_dir(&self) {
-        let dir = self.settings.download_directory.clone();
-        let hidden = self
-            .accounts
-            .values()
-            .filter_map(|session| session.backend.as_ref());
-        for backend in self.backend.iter().chain(hidden) {
-            backend.send(crate::backend::Command::SetMediaDownloadDir(dir.clone()));
-        }
-    }
-
-    /// Saves the shared preferences, and the active account's own ones.
-    pub(super) fn save_settings(&mut self) -> std::io::Result<()> {
-        self.settings.last_chat = self.open_chat.active_chat.clone();
-        self.settings.save(&self.settings_path)?;
-        if self.legacy_layout {
-            return Ok(());
-        }
-        AccountSettings::from_settings(&self.settings)
-            .save(&self.active_dirs.account_settings_file())
-    }
-
     pub(super) fn save_registry(&self) {
         if self.legacy_layout {
             return;
@@ -260,14 +201,26 @@ impl NativeApplication {
         let mut withdrawn = Vec::new();
         let mut call_events = Vec::new();
         let mut poll_errors = Vec::new();
+        let mut shared_links = Vec::new();
+        let mut chats_ready = false;
+        let mut logged_out = false;
         for event in events {
             if let Some(error) = super::dispatch::poll_error_message(&event) {
                 poll_errors.push(error);
             }
             if matches!(event, Event::Link(LinkStatus::LoggedOut)) {
+                logged_out = true;
                 withdrawn.extend(session.chat_snapshots.iter().map(|chat| chat.id.clone()));
             }
+            if matches!(event, Event::Chats(_)) {
+                chats_ready = true;
+            }
             match event {
+                Event::SharedLinkSaved {
+                    uri,
+                    request,
+                    saved,
+                } => shared_links.push((uri, request, saved)),
                 Event::Profile { phone, name } => profiles.push((phone, name)),
                 event @ (Event::Call(_)
                 | Event::CallWaiting(_)
@@ -278,10 +231,18 @@ impl NativeApplication {
                 }
             }
         }
+        if logged_out {
+            self.link_ready_accounts.remove(&id);
+        } else if chats_ready {
+            self.link_ready_accounts.insert(id);
+        }
         if session.settings != previous_settings
             && let Err(error) = session.settings.save(&session.dirs.account_settings_file())
         {
             log::warn!("could not save hidden account preferences: {error}");
+        }
+        for (uri, request, saved) in shared_links {
+            self.shared_link_saved(id, uri, request, saved, sender);
         }
         for event in call_events {
             self.handle_call_event(id, event, sender);
@@ -420,14 +381,29 @@ impl NativeApplication {
             send_read_receipts: self.settings.send_read_receipts,
             send_typing: self.settings.send_typing,
             link_previews: self.settings.link_previews,
+            list_count: self.custom_lists.as_ref().map(Vec::len),
+            lists_updating: self.lists_updating,
         };
         let input_sender = sender.clone();
         let setting_sender = sender.clone();
+        let lists_sender = sender.clone();
+        let account = self.active_account;
         let dialog = super::profile_dialog::ProfileDialog::present(
             &self.window,
             init,
             move |edit| input_sender.input(Input::SaveProfile(edit)),
             move |change| setting_sender.input(Input::ApplyAccountSetting(change)),
+            move |dialog, origin| {
+                lists_sender.input(Input::OpenProfileListManager(
+                    account,
+                    dialog.downgrade().into(),
+                    origin.downgrade().into(),
+                ));
+            },
+        );
+        dialog.set_lists(
+            self.custom_lists.as_ref().map(Vec::len),
+            self.lists_updating,
         );
         if let Some(backend) = &self.backend {
             backend.send(crate::backend::Command::ContactAbout { id: own });
@@ -551,10 +527,21 @@ impl NativeApplication {
         let Some(mut session) = self.accounts.remove(&id) else {
             return;
         };
+        if let Some((_, account, phone, text)) = self.link_lookup.take() {
+            self.link_lookup_inflight = false;
+            let mut uri = url::Url::parse("whatsapp://send").expect("static URL");
+            uri.query_pairs_mut().append_pair("phone", &phone);
+            if let Some(text) = text {
+                uri.query_pairs_mut().append_pair("text", &text);
+            }
+            self.waiting_shared_links
+                .push_back((account, uri.to_string()));
+        }
         if self.save_settings().is_err() {
             log::warn!("could not save account {}'s settings", self.active_account);
         }
         self.close_media_viewer();
+        self.close_status_viewer();
         self.leave_screen();
         if let Some(bridge) = self
             .chats
@@ -585,7 +572,9 @@ impl NativeApplication {
         std::mem::swap(&mut self.syncing, &mut session.syncing);
         std::mem::swap(&mut self.chat_snapshots, &mut session.chat_snapshots);
         std::mem::swap(&mut self.custom_lists, &mut session.custom_lists);
+        std::mem::swap(&mut self.lists_updating, &mut session.lists_updating);
         std::mem::swap(&mut self.contacts, &mut session.contacts);
+        std::mem::swap(&mut self.address_book, &mut session.address_book);
         std::mem::swap(&mut self.avatars, &mut session.avatars);
         std::mem::swap(&mut self.avatar_requests, &mut session.avatar_requests);
         std::mem::swap(&mut self.drafts, &mut session.drafts);
@@ -596,6 +585,12 @@ impl NativeApplication {
         std::mem::swap(&mut self.sticker_packs, &mut session.sticker_packs);
         std::mem::swap(&mut self.recent_stickers, &mut session.recent_stickers);
         std::mem::swap(&mut self.favorite_stickers, &mut session.favorite_stickers);
+        std::mem::swap(
+            &mut self.phone_favorite_stickers,
+            &mut session.phone_favorite_stickers,
+        );
+        std::mem::swap(&mut self.status_threads, &mut session.status_threads);
+        std::mem::swap(&mut self.status_privacy, &mut session.status_privacy);
         AVATAR_TEXTURES.with_borrow_mut(|cache| {
             AVATAR_TEXTURE_REFERENCES.with_borrow_mut(|references| {
                 move_avatar_references(cache, references, &session.avatars, &self.avatars)
@@ -611,6 +606,9 @@ impl NativeApplication {
         session.id = self.active_account;
         self.accounts.insert(session.id, session);
         self.active_account = id;
+        self.process_waiting_shared_links(sender);
+        self.show_unsaved_link(sender);
+        self.list_batch_completed.switch_account(id);
         self.registry.active = Some(id);
         self.save_registry();
 
@@ -623,6 +621,8 @@ impl NativeApplication {
         self.reset_shared_chats(chats);
         self.flush_chats();
         self.reload_calls();
+        let threads = std::mem::take(&mut self.status_threads);
+        self.reset_statuses(threads);
         self.refresh_sticker_picker(sender);
         if restore_chat && let Some(chat) = self.settings.last_chat.clone() {
             self.handle_input(Input::OpenChatId(chat), sender.clone());
@@ -634,10 +634,26 @@ impl NativeApplication {
     /// Clears everything on screen that belongs to the open conversation, so
     /// nothing of one account shows or acts in another.
     pub(super) fn leave_screen(&mut self) {
+        if let Some((_, account, phone, text)) = self.link_lookup.take() {
+            let mut uri = url::Url::parse("whatsapp://send").expect("static URL");
+            uri.query_pairs_mut().append_pair("phone", &phone);
+            if let Some(text) = text {
+                uri.query_pairs_mut().append_pair("text", &text);
+            }
+            self.waiting_shared_links
+                .push_back((account, uri.to_string()));
+            self.link_lookup_inflight = false;
+        }
         self.dismiss_list_change_toast();
+        self.list_batch_completed.clear();
         self.list_manager = None;
+        self.list_name_dialog = None;
+        self.list_batch_pending.clear();
+        self.list_creating = None;
         self.close_chat_row_menu();
+        self.channel_ui.reset();
         self.close_media_viewer();
+        self.close_status_viewer();
         // Pickers answer by chat id only; an answer must not land in another account.
         self.cancel_portal_requests();
         // Stacked dialogs close one at a time.
@@ -670,7 +686,7 @@ impl NativeApplication {
         self.transcript_requests.initial = None;
         self.transcript_requests.older = None;
         self.chat_ids.clear();
-        self.reset_chat_filters(false, false);
+        self.reset_chat_filters(false);
         self.open_chat.reset_messages();
         self.messages.clear();
         self.presence.clear();
@@ -689,6 +705,8 @@ impl NativeApplication {
         self.audio.played_voice.clear();
         self.pending_attachments.clear();
         self.document_attachments.clear();
+        self.send_hd.clear();
+        self.uploads.clear();
         self.pending_clipboard_images.clear();
         self.audio.selected_voice = None;
         self.audio.selected_voice_message = None;
@@ -703,7 +721,7 @@ impl NativeApplication {
         self.open_chat.transcript.clear();
         self.open_chat.pending_transcript.clear();
         self.message_menu.popdown();
-        if let Some((picker, _)) = &self.sticker_picker {
+        if let Some((picker, _)) = self.sticker_picker.take() {
             picker.popdown();
         }
     }
@@ -821,7 +839,13 @@ pub(super) fn unread_chat_count(chats: &[std::rc::Rc<crate::model::Chat>]) -> us
     let now = crate::util::now();
     chats
         .iter()
-        .filter(|chat| chat.unread > 0 && !chat.archived && !chat.locked && !chat.muted(now))
+        .filter(|chat| {
+            !chat.is_channel()
+                && chat.unread > 0
+                && !chat.archived
+                && !chat.locked
+                && !chat.muted(now)
+        })
         .count()
 }
 
@@ -834,7 +858,7 @@ pub(super) fn notice_text(
 ) -> (String, String) {
     let sender = || contact_sender_label(message.sender_name.as_deref(), &message.sender, contacts);
     let title = match known {
-        Some(chat) if chat.is_group() => chat.name.clone(),
+        Some(chat) if chat.is_group() || chat.is_channel() => chat.name.clone(),
         _ => contacts
             .get(&message.chat)
             .and_then(crate::model::Contact::label)
@@ -870,7 +894,9 @@ pub(super) fn apply_hidden_event(
                 session.account_known = false;
                 session.chat_snapshots.clear();
                 session.custom_lists = None;
+                session.lists_updating = false;
                 session.contacts.clear();
+                session.address_book.clear();
                 session.avatars.clear();
                 session.avatar_requests.clear();
                 session.drafts.clear();
@@ -878,6 +904,9 @@ pub(super) fn apply_hidden_event(
                 session.sticker_packs.clear();
                 session.recent_stickers.clear();
                 session.favorite_stickers.clear();
+                session.phone_favorite_stickers.clear();
+                session.status_threads.clear();
+                session.status_privacy = Default::default();
             }
             session.link = link;
         }
@@ -889,6 +918,7 @@ pub(super) fn apply_hidden_event(
             session.chat_snapshots = chats.into_iter().map(std::rc::Rc::new).collect()
         }
         Event::CustomLists(lists) => session.custom_lists = lists,
+        Event::CustomListsUpdating(updating) => session.lists_updating = updating,
         Event::ChatIdentity { alias, canonical } => {
             session.contacts.remove(&alias);
             if let Some(draft) = session.drafts.remove(&alias) {
@@ -934,14 +964,21 @@ pub(super) fn apply_hidden_event(
         },
         Event::ReceiptsPrivacy { disabled } => session.account_receipts_off = disabled,
         Event::LinkPreviewsChanged(enabled) => session.settings.link_previews = enabled,
+        Event::Statuses(threads) => session.status_threads = threads,
+        Event::AddressBook(changes) => {
+            super::status_tab::apply_address_book(&mut session.address_book, changes)
+        }
+        Event::StatusPrivacy(privacy) => session.status_privacy = privacy,
         Event::Stickers {
             saved,
             packs,
             recent,
+            favorites,
         } => {
             session.favorite_stickers = saved;
             session.sticker_packs = packs;
             session.recent_stickers = recent;
+            session.phone_favorite_stickers = favorites;
         }
 
         Event::Incoming { chat, message } => {
@@ -1086,6 +1123,7 @@ mod tests {
                         view_once: false,
                     },
                     animated: false,
+                    audio: None,
                 },
                 "Sticker",
             ),

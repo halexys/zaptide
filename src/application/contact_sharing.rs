@@ -499,7 +499,7 @@ mod tests {
         gtk::init().unwrap();
         adw::init().unwrap();
         let app = adw::Application::builder()
-            .application_id("dev.luminusos.ZapTide.ContactFixture")
+            .application_id("org.luminusos.ZapTide.ContactFixture")
             .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
             .build();
         app.register(gtk::gio::Cancellable::NONE).unwrap();
@@ -530,7 +530,7 @@ mod tests {
             }
         };
         let capture = |name: &str| {
-            // Xvfb occasionally has not drawn the first frame yet; retry briefly.
+            // The compositor occasionally has not drawn the first frame yet; retry briefly.
             let node = (0..10)
                 .find_map(|_| {
                     settle();

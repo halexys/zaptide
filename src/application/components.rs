@@ -41,15 +41,32 @@ impl NativeApplication {
             .as_deref()
             .and_then(|id| self.chat_snapshots.iter().find(|chat| chat.id == id))
             .map(std::rc::Rc::as_ref);
+        let hd_offered = self.open_chat.active_chat.as_ref().is_some_and(|chat| {
+            self.pending_attachments
+                .get(chat)
+                .into_iter()
+                .flatten()
+                .any(|path| {
+                    let mime = mime_guess::from_path(path).first_or_octet_stream();
+                    !self
+                        .document_attachments
+                        .contains(&(chat.clone(), path.clone()))
+                        && (mime.type_() == "video"
+                            || crate::media_metadata::is_photo(mime.essence_str()))
+                })
+        });
         ComposerState {
-            // Channels and announcement groups we cannot post to get no composer.
-            active: self
+            hd_offered,
+            hd: self
                 .open_chat
                 .active_chat
-                .as_deref()
-                .is_some_and(|id| !crate::model::ChatKind::is_channel_id(id))
-                && !chat.is_some_and(|chat| chat.read_only)
-                && self.message_selection.is_none(),
+                .as_ref()
+                .is_some_and(|chat| self.send_hd.contains(chat)),
+            // Announcement groups we cannot post to get no composer either.
+            active: self.open_chat.active_chat.is_some()
+                && self.message_selection.is_none()
+                && !self.channel_read_only()
+                && !chat.is_some_and(|chat| chat.read_only),
             recording: self.recording_active(),
             recording_blink: self.recording_blink(),
             recording_time: self.recording_time(),
@@ -70,6 +87,9 @@ impl NativeApplication {
                 .and_then(|chat| self.pending_clipboard_images.get(chat))
                 .map(|image| image.preview.clone()),
             can_attach: self.can_attach(),
+            can_poll: self.open_chat.editing.is_none()
+                && self.pending_send.is_none()
+                && chat.is_some_and(crate::model::Chat::can_send),
             can_mention: chat.is_some_and(|chat| !chat.participants.is_empty()),
             mention_candidates: self.mention_candidates(chat),
             editable: !self.audio.voice_send_pending
@@ -79,7 +99,7 @@ impl NativeApplication {
             can_send_voice: !self.recording_active()
                 && self.pending_send.is_none()
                 && !self.audio.voice_send_pending
-                && chat.is_some_and(crate::model::Chat::can_send),
+                && chat.is_some_and(|chat| chat.can_send() && !chat.is_channel()),
             can_send: chat.is_some_and(crate::model::Chat::can_send),
             link_previews: self.settings.link_previews,
         }
@@ -200,32 +220,38 @@ impl NativeApplication {
         view.set_empty_list_name(list_name.as_deref());
     }
 
-    fn sync_sidebar(&self) {
+    pub(super) fn sync_sidebar(&self) {
         let state = SidebarState {
             search_resets: self.search_resets,
+            search_text: self.chat_projection.query().to_owned(),
             filters: self.chat_filters,
             list_account: Some(self.active_account),
             custom_lists: self.custom_lists.as_ref().map(|lists| {
-                let mut choices: Vec<_> = lists
+                lists
                     .iter()
-                    .map(|list| (list.id.clone(), list.name.clone()))
-                    .collect();
-                choices.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-                choices
+                    .map(|list| {
+                        (
+                            list.id.clone(),
+                            list.name.clone(),
+                            crate::model::list_color::list_color_slot(list.color),
+                        )
+                    })
+                    .collect()
             }),
+            list_creation_unavailable: self.list_creation_unavailable(None),
+            lists_updating: self.lists_updating,
             selected_list: self.selected_custom_list.clone(),
             selected_list_empty: self.chat_projection.list_filter_is_empty(),
             archived: self.showing_archived(),
-            archived_unread: self.archived_unread_count(),
-            channels: self.showing_channels(),
-            channels_unread: self.channels_unread_count(),
-            chats_unread: self.chats_unread_count(),
+            status: self.status_ui.tab,
+            status_unseen: self.status_ui.unseen() + self.channel_unread_count(),
             calls: self.calls.tab,
             calls_unseen: self.calls.unseen(),
             calls_empty: self.calls.is_empty(),
             live_call: self.calls.in_call(),
             refreshing: self.refreshing(),
             empty: self.chat_ids.is_empty(),
+            empty_icon: self.chat_list_empty_icon(),
             empty_title: self.chat_list_empty_title(),
             empty_description: self.chat_list_empty_description(),
         };

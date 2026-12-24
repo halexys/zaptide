@@ -7,24 +7,75 @@ mod filter_transition_tests {
     use crate::native_chat_list::{ArchiveFilter, ChatKindFilter, ChatListFilters, MutedFilter};
 
     #[test]
+    fn archive_acknowledgement_rejects_other_accounts_and_stale_targets() {
+        use super::{ChatTarget, archive_acknowledgement_matches};
+        use crate::account::AccountId;
+        let target = ChatTarget::new(AccountId(1), "one@s.whatsapp.net");
+        let mut chat = crate::model::Chat::new(target.chat.clone(), "One".into());
+        chat.archive_uncertainty = Some("old".into());
+        assert!(archive_acknowledgement_matches(
+            AccountId(1),
+            &target,
+            Some(&chat),
+            "old",
+            true
+        ));
+        assert!(!archive_acknowledgement_matches(
+            AccountId(2),
+            &target,
+            Some(&chat),
+            "old",
+            true
+        ));
+        assert!(!archive_acknowledgement_matches(
+            AccountId(1),
+            &target,
+            Some(&chat),
+            "old",
+            false
+        ));
+        assert!(!archive_acknowledgement_matches(
+            AccountId(1),
+            &target,
+            Some(&chat),
+            "new",
+            true
+        ));
+        chat.id = "other@s.whatsapp.net".into();
+        assert!(!archive_acknowledgement_matches(
+            AccountId(1),
+            &target,
+            Some(&chat),
+            "old",
+            true
+        ));
+        chat.id = target.chat.clone();
+        chat.locked = true;
+        assert!(!archive_acknowledgement_matches(
+            AccountId(1),
+            &target,
+            Some(&chat),
+            "old",
+            true
+        ));
+    }
+
+    #[test]
     fn boolean_filter_transitions_are_independent() {
         let mut filters = ChatListFilters::default();
         ChatFilterInput::Unread(true).apply(&mut filters);
         ChatFilterInput::Pinned(true).apply(&mut filters);
-        ChatFilterInput::Archived(true).apply(&mut filters);
         ChatFilterInput::Muted(true).apply(&mut filters);
         assert_eq!(
             filters,
             ChatListFilters {
                 unread_only: true,
                 pinned_only: true,
-                archive: ArchiveFilter::Only,
                 muted: MutedFilter::Only,
                 ..Default::default()
             }
         );
         ChatFilterInput::Unread(false).apply(&mut filters);
-        ChatFilterInput::Archived(false).apply(&mut filters);
         assert_eq!(
             filters,
             ChatListFilters {
@@ -45,7 +96,6 @@ mod filter_transition_tests {
             pinned_only: true,
             private_only: true,
             groups_only: true,
-            channels: false,
             archive: ArchiveFilter::Only,
             muted: MutedFilter::Only,
         };
@@ -63,7 +113,6 @@ mod filter_transition_tests {
                     pinned_only: true,
                     private_only,
                     groups_only,
-                    channels: false,
                     archive: ArchiveFilter::Only,
                     muted: MutedFilter::Only,
                 }
@@ -79,18 +128,10 @@ pub(super) use backend_events::poll_error_message;
 
 impl ChatFilterInput {
     fn apply(self, filters: &mut crate::native_chat_list::ChatListFilters) {
-        use crate::native_chat_list::{ArchiveFilter, MutedFilter};
+        use crate::native_chat_list::MutedFilter;
         match self {
             Self::Unread(enabled) => filters.unread_only = enabled,
             Self::Pinned(enabled) => filters.pinned_only = enabled,
-            Self::Archived(enabled) => {
-                filters.archive = if enabled {
-                    ArchiveFilter::Only
-                } else {
-                    ArchiveFilter::Exclude
-                };
-            }
-            Self::Channels(enabled) => filters.channels = enabled,
             Self::Muted(enabled) => {
                 filters.muted = if enabled {
                     MutedFilter::Only
@@ -101,6 +142,55 @@ impl ChatFilterInput {
             Self::Kind(kind) => kind.apply(filters),
         }
     }
+}
+
+fn valid_archived_activation(
+    targets: &super::chats::ChatTargets,
+    account: crate::account::AccountId,
+    revision: u64,
+) -> bool {
+    targets.revision() == revision
+        && targets
+            .get(0)
+            .is_some_and(|(owner, id)| owner == account && id == ARCHIVED_ENTRY_ID)
+}
+
+fn row_activation_position(
+    targets: &super::chats::ChatTargets,
+    account: crate::account::AccountId,
+    chat: &str,
+    revision: u64,
+    calls_tab: bool,
+) -> Option<u32> {
+    if calls_tab || targets.revision() != revision {
+        return None;
+    }
+    targets.position(account, chat)
+}
+
+fn valid_chat_highlight(
+    targets: &super::chats::ChatTargets,
+    account: crate::account::AccountId,
+    chat: &str,
+    revision: u64,
+) -> bool {
+    targets.revision() == revision && targets.position(account, chat).is_some()
+}
+
+fn archive_acknowledgement_matches(
+    active: crate::account::AccountId,
+    target: &ChatTarget,
+    chat: Option<&crate::model::Chat>,
+    token: &str,
+    visible: bool,
+) -> bool {
+    visible
+        && active == target.account
+        && chat.is_some_and(|chat| {
+            chat.id == target.chat
+                && !chat.locked
+                && chat.archive_uncertainty.as_deref() == Some(token)
+        })
 }
 
 impl NativeApplication {
@@ -136,7 +226,7 @@ impl NativeApplication {
     fn show_about(&mut self) {
         let about = adw::AboutDialog::builder()
                 .application_name("ZapTide")
-                .application_icon("dev.luminusos.ZapTide")
+                .application_icon("org.luminusos.ZapTide")
                 .version(env!("CARGO_PKG_VERSION"))
                 .developer_name("LuminusOS")
                 .developers(["LuminusOS"])
@@ -326,47 +416,32 @@ impl NativeApplication {
         }
     }
 
-    fn show_chat_info(&mut self, sender: ComponentSender<Self>) {
-        if let Some(chat) = &self.open_chat.active_chat {
-            self.show_chat_info_of(ChatTarget::new(self.active_account, chat), sender);
+    /// Without an activation token, as from a tray host that sends none, the
+    /// compositor ignores raising a window that is not focused, a minimised
+    /// one included; mapping the window again is then what brings it back.
+    fn raise_from_tray(&self, token: Option<&str>) {
+        if token.is_none() && self.window.is_visible() && !self.window.is_active() {
+            self.window.set_visible(false);
         }
-    }
-
-    pub(super) fn show_chat_info_of(&mut self, target: ChatTarget, sender: ComponentSender<Self>) {
-        if let Some(chat) = self.targeted_chat(&target).cloned() {
-            self.close_chat_info();
-            self.info_about = show_chat_info_dialog(
-                &self.window,
-                (target.account, &chat),
-                &self.contacts,
-                self.avatars.get(&chat.id).map(std::path::PathBuf::as_path),
-                self.presence.get(&chat.id).copied(),
-                (&self.chat_snapshots, &self.avatars),
-                &dialog_action_callback(&sender),
-            );
-            self.info_dialog.set(self.window.visible_dialog().as_ref());
-            if self.info_about.is_some()
-                && let Some(backend) = &self.backend
-            {
-                backend.send(crate::backend::Command::ContactAbout {
-                    id: chat.id.clone(),
-                });
-            }
-        }
+        super::show_window(&self.window, token);
     }
 
     fn handle_tray_action(
         &mut self,
-        action: crate::native_tray::TrayAction,
+        request: crate::native_tray::TrayRequest,
         sender: ComponentSender<Self>,
     ) {
         use crate::native_tray::TrayAction;
-        match action {
-            TrayAction::ToggleWindow if self.window.is_visible() => self.window.set_visible(false),
-            TrayAction::ToggleWindow => self.window.present(),
-            TrayAction::ShowWindow => self.window.present(),
+        let token = request.activation_token.as_deref();
+        match request.action {
+            // A minimised, covered or unfocused window is brought up instead:
+            // Wayland does not say which of those it is.
+            TrayAction::ToggleWindow if self.window.is_visible() && self.window.is_active() => {
+                self.window.set_visible(false)
+            }
+            TrayAction::ToggleWindow | TrayAction::ShowWindow => self.raise_from_tray(token),
             TrayAction::NewChat => {
-                self.window.present();
+                self.raise_from_tray(token);
                 sender.input(Input::ShowNewChat);
             }
             TrayAction::ToggleNotifications => {
@@ -376,7 +451,7 @@ impl NativeApplication {
                 }
             }
             TrayAction::Preferences => {
-                self.window.present();
+                self.raise_from_tray(token);
                 sender.input(Input::ShowPreferences);
             }
             TrayAction::Quit => sender.input(Input::Quit),
@@ -452,13 +527,17 @@ impl NativeApplication {
             .position(gtk::PositionType::Top)
             .css_classes(["zaptide-sticker-picker"])
             .build();
-        popover.connect_closed(|popover| {
+        let stop = sender.clone();
+        popover.connect_closed(move |popover| {
+            stop.input(Input::StopStickerPreview);
             let popover = popover.clone();
             gtk::glib::idle_add_local_once(move || popover.unparent());
         });
         let (content, stack) = sticker_picker_content(
             &self.recent_stickers,
             &self.favorite_stickers,
+            &self.phone_favorite_stickers,
+            &self.sticker_packs,
             &self.active_dirs.saved_sticker_dir(),
             "all",
             &dialog_action_callback(&sender),
@@ -619,7 +698,7 @@ impl NativeApplication {
     fn confirm_open_chat_deletion(&self, delete_chat: bool, sender: ComponentSender<Self>) {
         if let Some(chat) = &self.open_chat.active_chat {
             let target = ChatTarget::new(self.active_account, chat);
-            self.confirm_chat_deletion(target, delete_chat, sender);
+            self.confirm_chat_deletion(target, delete_chat, false, sender);
         }
     }
 
@@ -627,6 +706,7 @@ impl NativeApplication {
         &self,
         target: ChatTarget,
         delete_chat: bool,
+        row_action: bool,
         sender: ComponentSender<Self>,
     ) {
         let Some(chat) = self.targeted_chat(&target) else {
@@ -637,7 +717,9 @@ impl NativeApplication {
             chat,
             delete_chat,
             move || {
-                sender.input(if delete_chat {
+                sender.input(if row_action {
+                    Input::ConfirmRowChatDeletion(target.clone(), delete_chat)
+                } else if delete_chat {
                     Input::ConfirmDeleteChat(target.clone())
                 } else {
                     Input::ConfirmClearChat(target.clone())
@@ -707,6 +789,7 @@ impl NativeApplication {
                     .and_then(|target| messages.iter().position(|id| *id == target))
                     .unwrap_or(0);
                 self.close_media_viewer();
+                self.close_status_viewer();
                 let output = sender.clone();
                 let back = sender.clone();
                 let page = build_photo(
@@ -734,6 +817,7 @@ impl NativeApplication {
                 };
                 let details = self.viewer_details(snapshot);
                 self.close_media_viewer();
+                self.close_status_viewer();
                 let output = sender.clone();
                 let back = sender.clone();
                 let page = build_video(
@@ -762,6 +846,9 @@ impl NativeApplication {
             }
             crate::native_media::NativeMediaAction::Download { message, .. } => {
                 self.activate_attachment(&message)
+            }
+            crate::native_media::NativeMediaAction::ToggleStickerSound { chat, message } => {
+                self.toggle_sticker_sound(&chat, &message, &sender);
             }
             crate::native_media::NativeMediaAction::VotePoll {
                 chat,
@@ -837,6 +924,7 @@ impl NativeApplication {
             }
             crate::native_media::NativeMediaAction::Open(path) => {
                 self.close_media_viewer();
+                self.close_status_viewer();
                 if let Some(id) = self
                     .open_chat
                     .message_snapshots
@@ -948,6 +1036,36 @@ impl NativeApplication {
                     &dialog_action_callback(&sender),
                 );
             }
+            Input::ActivateArchived(account, revision) => {
+                let targets = self.chat_targets.borrow();
+                let valid = valid_archived_activation(&targets, account, revision);
+                drop(targets);
+                if account == self.active_account
+                    && valid
+                    && !self.showing_archived()
+                    && !self.calls.tab
+                    && !self.status_ui.tab
+                {
+                    self.sidebar_visible = true;
+                    self.show_archived_chats();
+                }
+            }
+            Input::ActivateChat(account, chat, revision) => {
+                let position = if account == self.active_account {
+                    row_activation_position(
+                        &self.chat_targets.borrow(),
+                        account,
+                        &chat,
+                        revision,
+                        self.calls.tab || self.status_ui.tab,
+                    )
+                } else {
+                    None
+                };
+                if let Some(position) = position {
+                    self.select_chat(position);
+                }
+            }
             Input::SelectChat(account, chat) => {
                 let position = self.chat_targets.borrow().position(account, &chat);
                 if let Some(position) = position {
@@ -959,9 +1077,12 @@ impl NativeApplication {
                 scroll_to_end(&self.messages.view);
             }
             Input::TranscriptAtEnd => self.recent_messages_pending = false,
-            Input::HighlightChat(position) => {
-                if let Some(chat) = self.chat_ids.get(position as usize) {
-                    self.chat_projection.select(chat.clone());
+            Input::HighlightChat(account, chat, revision) => {
+                let targets = self.chat_targets.borrow();
+                if account == self.active_account
+                    && valid_chat_highlight(&targets, account, &chat, revision)
+                {
+                    self.chat_projection.select(chat);
                 }
             }
             Input::LoadOlder(epoch) => {
@@ -978,18 +1099,206 @@ impl NativeApplication {
                     self.handle_input(Input::OpenChatId(chat), sender);
                 }
             }
-            Input::OpenChatId(chat) => {
+            Input::OpenChatId(chat) if crate::model::is_channel_id(&chat) => {
+                // Channels are listed in the Updates tab, not among chats.
                 self.window.present();
                 self.calls.tab = false;
+                self.show_channel(chat);
+            }
+            Input::OpenChatId(chat) => {
+                self.window.present();
+                self.chat_targets
+                    .borrow_mut()
+                    .switch_tab(&mut self.calls.tab, false);
+                if self.status_ui.tab {
+                    self.show_status_tab(false);
+                }
                 let archived = self
                     .chat_snapshots
                     .iter()
                     .any(|known| known.id == chat && known.archived);
-                let channel = crate::model::ChatKind::is_channel_id(&chat);
-                self.reset_chat_filters(archived && !channel, channel);
+                if archived {
+                    self.show_archived_chats();
+                } else {
+                    self.hide_archived_chats();
+                }
                 self.sync_chat_projection();
+                if !self.chat_ids.contains(&chat) {
+                    let main_list = self.main_list.take();
+                    self.reset_chat_filters(archived);
+                    self.main_list = main_list;
+                    self.sync_chat_projection();
+                }
                 if let Some(position) = self.chat_ids.iter().position(|id| id == &chat) {
                     self.select_chat(position as u32);
+                }
+            }
+            Input::OpenExternalWhatsAppLink(uri) => {
+                self.window.present();
+                if let Some(link) = whatsapp_link::parse(&uri) {
+                    if link.text.as_deref().is_some_and(|text| !text.is_empty()) {
+                        self.waiting_unsaved_shared_links
+                            .push_back((self.active_account, uri.clone()));
+                        self.save_shared_link(self.active_account, uri, &sender);
+                    } else {
+                        self.waiting_shared_links
+                            .push_back((self.active_account, uri));
+                        self.process_waiting_shared_links(&sender);
+                    }
+                }
+            }
+            Input::ShowSavedSharedLinks => {
+                if self
+                    .waiting_unsaved_shared_links
+                    .iter()
+                    .any(|(account, _)| *account == self.active_account)
+                {
+                    self.show_unsaved_link(&sender);
+                } else if let Some(backend) = &self.backend {
+                    backend.send(crate::backend::Command::LoadSharedLinks);
+                }
+            }
+            Input::UnsavedLinkResponse(account, uri, response) => {
+                self.unsaved_link_dialog_open = false;
+                if response == "retry" {
+                    self.save_shared_link(account, uri, &sender);
+                } else if response == "copy" {
+                    if let Some(text) = whatsapp_link::parse(&uri).and_then(|link| link.text) {
+                        crate::native_portals::NativePortals::write_clipboard_text(
+                            &self.window.clipboard(),
+                            &text,
+                        );
+                    }
+                    if let Some(index) = self
+                        .waiting_unsaved_shared_links
+                        .iter()
+                        .position(|item| item.0 == account && item.1 == uri)
+                    {
+                        self.waiting_unsaved_shared_links.remove(index);
+                    }
+                    self.show_unsaved_link(&sender);
+                }
+            }
+            Input::SharedLinkSaveTimedOut(account, request) => {
+                if let Some(index) = self
+                    .shared_link_saves_inflight
+                    .iter()
+                    .position(|item| item.0 == account && item.2 == request)
+                {
+                    self.shared_link_saves_inflight.remove(index);
+                    self.show_unsaved_link(&sender);
+                }
+            }
+            Input::OpenSavedSharedLink(account, uri) => {
+                if account == self.active_account {
+                    self.waiting_shared_links.push_back((account, uri));
+                    self.process_waiting_shared_links(&sender);
+                    if !self.link.is_connected() || !self.link_ready_accounts.contains(&account) {
+                        self.toast(&gettext("The link is saved until you connect"));
+                    }
+                }
+            }
+            Input::RemoveSavedSharedLink(account, index, uri) => {
+                if account == self.active_account
+                    && let Some(backend) = &self.backend
+                {
+                    backend.send(crate::backend::Command::RemoveSharedLink(index, uri));
+                }
+            }
+            Input::SavedLinkDialogClosed => self.saved_link_dialog_open = false,
+            Input::LinkLookupResponse(account, request, response) => {
+                if self.link_lookup.as_ref().is_some_and(|lookup| {
+                    lookup.0 == request && lookup.1 == account && account == self.active_account
+                }) {
+                    self.link_lookup_response(&response, &sender);
+                }
+            }
+            Input::LinkLookupTimedOut(account, request) => {
+                if let Some((pending, owner, phone, _)) = self.link_lookup.clone()
+                    && pending == request
+                    && owner == account
+                    && account == self.active_account
+                {
+                    self.finish_link_lookup(
+                        phone,
+                        request,
+                        crate::backend::LinkPhoneStatus::Uncertain,
+                        &sender,
+                    );
+                }
+            }
+            Input::OpenWhatsAppLink(uri) => {
+                self.window.present();
+                let Some(link) = whatsapp_link::parse(&uri) else {
+                    return;
+                };
+                if let Some(phone) = link.phone {
+                    let id = format!("{phone}@s.whatsapp.net");
+                    if self.chat_snapshots.iter().any(|chat| chat.id == id) {
+                        if self.open_chat.active_chat.as_deref() != Some(id.as_str()) {
+                            self.handle_input(Input::OpenChatId(id.clone()), sender.clone());
+                        }
+                        if let Some(text) = link.text {
+                            if self.open_chat.active_chat.as_deref() == Some(&id)
+                                && self.open_chat.editing.is_none()
+                                && !self.composer_has_text()
+                                && !self
+                                    .pending_link_texts
+                                    .iter()
+                                    .any(|(account, _, _)| *account == self.active_account)
+                            {
+                                self.composer_buffer.set_text(&text);
+                            } else {
+                                self.pending_link_texts
+                                    .push_back((self.active_account, id, text));
+                                if self.open_chat.editing.is_none() {
+                                    self.show_link_text_dialog(&sender);
+                                } else {
+                                    self.notify_pending_link_text(&sender);
+                                }
+                            }
+                        }
+                    } else {
+                        if self.link_lookup.is_some() {
+                            self.waiting_shared_links
+                                .push_back((self.active_account, uri));
+                        } else {
+                            self.begin_link_lookup(phone, link.text, &sender);
+                        }
+                    }
+                } else if let Some(text) = link.text {
+                    self.pending_link_recipients
+                        .push_back((self.active_account, text));
+                    self.show_link_recipient_picker(&sender);
+                }
+            }
+            Input::ReviewLinkText => {
+                if self
+                    .pending_link_texts
+                    .iter()
+                    .any(|(account, _, _)| *account == self.active_account)
+                {
+                    self.show_link_text_dialog(&sender);
+                } else {
+                    self.show_link_recipient_picker(&sender);
+                }
+            }
+            Input::LinkTextResponse(account, response) => {
+                if account == self.active_account {
+                    self.resolve_link_text(&response, &sender);
+                } else {
+                    self.link_text_dialog_open = false;
+                }
+            }
+            Input::LinkRecipientChosen(account, chat) => {
+                if account == self.active_account {
+                    self.choose_link_recipient(chat, &sender);
+                }
+            }
+            Input::LinkPickerClosed => {
+                self.link_picker_open = false;
+                if !self.pending_link_recipients.is_empty() {
+                    self.notify_pending_link_text(&sender);
                 }
             }
             Input::SearchChats(query) => {
@@ -1014,6 +1323,46 @@ impl NativeApplication {
                 }
             }
             Input::ShowCalls(on) => self.show_calls_tab(on),
+            Input::ShowStatus(on) => self.show_status_tab(on),
+            Input::OpenStatus(thread) => self.open_status(thread),
+            Input::CloseStatusViewer => self.close_status_viewer(),
+            Input::NextStatusThread => self.next_status_thread(),
+            Input::PreviousStatusThread => self.previous_status_thread(),
+            Input::NewStatus => self.new_status(),
+            Input::OpenChannel(chat) => self.open_channel(chat),
+            Input::ShowFollowChannel => self.show_follow_channel(&sender),
+            Input::PreviewChannelInvite(invite) => self.preview_channel_invite(invite),
+            Input::ShowCreateChannel => self.show_channel_editor(None, &sender),
+            Input::ShowEditChannel(chat) => self.show_channel_editor(Some(chat), &sender),
+            Input::SubmitChannel(chat, edit) => self.submit_channel(chat, edit),
+            Input::ChannelMenu(chat, x, y) => self.show_channel_menu(chat, x, y, &sender),
+            Input::ShowChannelInfo(chat) => self.show_channel_info(chat, &sender),
+            Input::FollowChannel(chat) => self.follow_channel(chat),
+            Input::ConfirmUnfollowChannel(chat) => self.confirm_unfollow_channel(chat, &sender),
+            Input::UnfollowChannel(chat) => self.unfollow_channel(chat),
+            Input::ConfirmDeleteChannel(chat) => self.confirm_delete_channel(chat, &sender),
+            Input::DeleteChannel(chat) => self.delete_channel(chat),
+            Input::SetChannelMuted(chat, muted) => self.set_channel_muted(chat, muted),
+            Input::SetChannelPinned(chat, pinned) => {
+                if let Some(backend) = &self.backend {
+                    backend.send(crate::backend::Command::SetPinned(chat, pinned));
+                }
+            }
+            Input::FollowOpenChannel => self.follow_open_channel(),
+            Input::PostStatus(post) => self.post_status(post),
+            Input::SetStatusPrivacy(privacy) => self.set_status_privacy(privacy),
+            Input::ReactStatus { sender, id, emoji } => self.react_status(sender, id, emoji),
+            Input::ReplyStatus { sender, id, text } => self.reply_status(sender, id, text),
+            Input::DeleteStatus { id, .. } => self.delete_status(id),
+            Input::RevokeStatus { id } => self.revoke_status(id),
+            Input::MuteStatus { sender, muted } => self.mute_status(sender, muted),
+            Input::MarkStatusViewed { sender, id } => self.mark_status_viewed(sender, id),
+            Input::FetchStatusMedia { sender, id } => self.fetch_status_media(sender, id),
+            Input::ShowArchivedChats => {
+                self.sidebar_visible = true;
+                self.show_archived_chats();
+            }
+            Input::HideArchivedChats => self.hide_archived_chats(),
             Input::SelectCall(index) => self.select_call(index),
             Input::OpenCallChat => {
                 if let Some(chat) = self.selected_call_chat() {
@@ -1042,10 +1391,15 @@ impl NativeApplication {
             Input::ToggleSelectedArchive => {
                 if let Some(chat) = self.selected_chat() {
                     let target = ChatTarget::new(self.active_account, &chat.id);
-                    self.archive_chat(target, !chat.archived, &sender);
+                    self.archive_chat(target, !chat.archived, false, &sender);
                 }
             }
             Input::SetChatArchived(target, archived) => self.set_chat_archived(target, archived),
+            Input::SetRowChatArchived(target, archived) => {
+                if self.visible_targeted_chat(&target) {
+                    self.set_chat_archived(target, archived);
+                }
+            }
             Input::ToggleSelectedMute => {
                 if let Some(chat) = self.selected_chat().cloned()
                     && let Some(backend) = &self.backend
@@ -1109,15 +1463,18 @@ impl NativeApplication {
             ),
             Input::StartChat { id, name } => {
                 if !self.chat_snapshots.iter().any(|chat| chat.id == id) {
-                    self.apply_chat_changes(vec![ChatChange::Update(crate::model::Chat::new(
-                        id.clone(),
-                        name,
+                    self.apply_chat_changes(vec![ChatChange::Update(Box::new(
+                        crate::model::Chat::new(id.clone(), name),
                     ))]);
                 }
                 sender.input(Input::OpenChatId(id));
             }
             Input::Tray(action) => self.handle_tray_action(action, sender),
-            Input::WindowVisibilityChanged => {}
+            Input::WindowVisibilityChanged => {
+                if let Some(viewer) = &self.status_viewer {
+                    viewer.set_hidden(!self.window.is_visible() || self.window.is_suspended());
+                }
+            }
             Input::PresenceChanged => {}
             Input::PresenceDue(due) => self.presence_watch.woke(due),
             Input::TogglePhoneLinking => {
@@ -1177,12 +1534,14 @@ impl NativeApplication {
                     self.open_quoted(message);
                 }
             }
+            Input::DownloadHd(messages) => self.download_hd(&messages),
             Input::OpenQuotedOf(id) => {
                 if let Some(message) = self.open_chat.message_snapshots.get(&id).cloned() {
                     self.open_quoted(message);
                 }
             }
             Input::ReplySelected => self.reply_selected(),
+            Input::ReplyTo(target, id) => self.reply_to_message(target, id),
             Input::EditSelected => self.edit_selected(),
             Input::CancelReply => self.cancel_reply(),
             Input::CancelEdit => self.cancel_edit(),
@@ -1235,6 +1594,7 @@ impl NativeApplication {
                 }
             },
             Input::SendSticker(path) => {
+                self.stop_sticker_preview();
                 if let Some((popover, _)) = self.sticker_picker.take() {
                     popover.popdown();
                 }
@@ -1244,6 +1604,12 @@ impl NativeApplication {
                         path,
                     });
                 }
+            }
+            Input::PreviewStickerSound(path) => {
+                self.preview_sticker_sound(&path, &sender);
+            }
+            Input::StopStickerPreview => {
+                self.stop_sticker_preview();
             }
             Input::RemoveSticker(path) => {
                 if let Some(backend) = &self.backend {
@@ -1306,6 +1672,15 @@ impl NativeApplication {
             } => attachments::attachments_picked(self, chat, paths, documents),
             Input::ClearAttachments => attachments::clear_attachments(self),
             Input::RemoveAttachment(path) => attachments::remove_attachment(self, &path),
+            Input::SetSendHd(hd) => {
+                if let Some(chat) = self.open_chat.active_chat.clone() {
+                    if hd {
+                        self.send_hd.insert(chat);
+                    } else {
+                        self.send_hd.remove(&chat);
+                    }
+                }
+            }
             Input::CopyTranscript => self.copy_transcript(),
             Input::CopySelection => self.copy_selection(),
             Input::PasteCopiedMessages(copied) => self.paste_copied_messages(copied, &sender),
@@ -1381,7 +1756,9 @@ impl NativeApplication {
                 }
             }
             Input::EscapePressed => {
-                if self.media_viewer.is_some() {
+                if self.status_viewer.is_some() {
+                    self.close_status_viewer();
+                } else if self.media_viewer.is_some() {
                     self.close_media_viewer();
                 } else {
                     self.press_escape();
@@ -1393,6 +1770,47 @@ impl NativeApplication {
             Input::ShowFullAvatar(id, preview) => self.request_full_avatar(id, preview),
             Input::ChatRowMenu { target, x, y } => self.show_chat_row_menu(&target, x, y, &sender),
             Input::ChatRowAction(target, action) => self.chat_row_action(target, action, sender),
+            Input::ReviewArchiveUncertainty(target, token) => {
+                if archive_acknowledgement_matches(
+                    self.active_account,
+                    &target,
+                    self.targeted_chat(&target).map(|chat| chat.as_ref()),
+                    &token,
+                    self.visible_targeted_chat(&target),
+                ) {
+                    let dialog = adw::AlertDialog::builder()
+                        .heading(gettext("Archive Status Uncertain"))
+                        .body(gettext("The archive status of this chat may differ on your other devices. Acknowledging this warning does not synchronize the chat."))
+                        .body_use_markup(false)
+                        .build();
+                    dialog.add_response("cancel", &gettext("Cancel"));
+                    dialog.add_response("acknowledge", &gettext("Acknowledge"));
+                    dialog.set_close_response("cancel");
+                    let sender = sender.clone();
+                    dialog.connect_response(Some("acknowledge"), move |_, _| {
+                        sender.input(Input::AcknowledgeArchiveUncertainty(
+                            target.clone(),
+                            token.clone(),
+                        ));
+                    });
+                    dialog.present(Some(&self.window));
+                }
+            }
+            Input::AcknowledgeArchiveUncertainty(target, token) => {
+                if archive_acknowledgement_matches(
+                    self.active_account,
+                    &target,
+                    self.targeted_chat(&target).map(|chat| chat.as_ref()),
+                    &token,
+                    self.visible_targeted_chat(&target),
+                ) && let Some(backend) = &self.backend
+                {
+                    backend.send(crate::backend::Command::AcknowledgeArchiveUncertainty {
+                        chat: target.chat,
+                        token,
+                    });
+                }
+            }
             Input::AddChatToList {
                 target,
                 list,
@@ -1403,9 +1821,58 @@ impl NativeApplication {
                 list,
                 list_name,
             } => self.remove_chat_from_list(target, list, list_name),
+            Input::NewListForChat(target) => {
+                if self.visible_targeted_chat(&target)
+                    && super::lists::can_join_list(&target.chat)
+                    && self.can_create_list()
+                {
+                    self.open_list_name_dialog(Some(target), &sender);
+                }
+            }
+            Input::ListNameAction(dialog, action) => {
+                if let Some(dialog) = dialog.upgrade() {
+                    self.handle_list_name_action(dialog, action, &sender);
+                }
+            }
+            Input::ListBatchEvent(account, id, phase, result) => {
+                self.handle_list_batch_event(account, id, phase, result, &sender);
+            }
+            Input::ListResultsAction(account, parent, action) => {
+                if let Some(parent) = parent.upgrade() {
+                    self.handle_list_results_action(account, &parent, action, &sender);
+                }
+            }
             Input::OpenListManager(account, button) => {
                 if let Some(button) = button.upgrade() {
-                    self.open_list_manager(account, button, &sender);
+                    self.open_list_manager(account, button.upcast(), &sender);
+                }
+            }
+            Input::OpenProfileListManager(account, profile, origin) => {
+                if let (Some(profile), Some(origin)) = (profile.upgrade(), origin.upgrade())
+                    && self
+                        .profile_dialog
+                        .as_ref()
+                        .is_some_and(|dialog| dialog.is_dialog(&profile))
+                    && self.window.visible_dialog().as_ref() == Some(&profile)
+                {
+                    self.open_list_manager(account, origin, &sender);
+                }
+            }
+            Input::NewListFromFilters(account, button) => {
+                if account == self.active_account
+                    && self.can_create_list()
+                    && let Some(button) = button.upgrade()
+                {
+                    button.popdown();
+                    self.open_list_name_dialog(None, &sender);
+                    if let Some(dialog) = &self.list_name_dialog {
+                        let origin = button.downgrade();
+                        dialog.dialog.connect_closed(move |_| {
+                            if let Some(button) = origin.upgrade() {
+                                button.grab_focus();
+                            }
+                        });
+                    }
                 }
             }
             Input::ListManagerAction(dialog, action) => {
@@ -1440,6 +1907,11 @@ impl NativeApplication {
             Input::ConfirmDeleteChat(target) => {
                 self.send_chat_deletion(target, true);
             }
+            Input::ConfirmRowChatDeletion(target, delete_chat) => {
+                if self.visible_targeted_chat(&target) {
+                    self.send_chat_deletion(target, delete_chat);
+                }
+            }
             Input::VoteOption(choice) => {
                 self.poll_choice = choice;
                 self.vote_selected();
@@ -1458,18 +1930,160 @@ impl NativeApplication {
             Input::SendText { text, link_preview } => self.send_text(text, link_preview),
             Input::Close => {
                 self.close_media_viewer();
+                // A hidden window must not keep playing or mark updates seen.
+                self.close_status_viewer();
                 self.cancel_portal_requests();
                 self.finish_close(sender);
             }
             Input::Quit => {
                 self.close_media_viewer();
+                self.close_status_viewer();
                 self.cancel_portal_requests();
                 self.request_shutdown(sender);
             }
             Input::ShutdownComplete => {
                 self.status = gettext("Shutdown complete");
-                relm4::main_application().quit();
+                if self.waiting_unsaved_shared_links.is_empty() {
+                    relm4::main_application().quit();
+                } else {
+                    self.shutdown_started = false;
+                    self.window.present();
+                    self.show_unsaved_link(&sender);
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod archived_navigation_regressions {
+    use super::*;
+    use crate::account::AccountId;
+    use crate::application::chats::ChatTargets;
+
+    #[test]
+    fn archived_highlight_preserves_open_chat_selection() {
+        let mut targets = ChatTargets::default();
+        let account = AccountId::FIRST;
+        targets.sync(account, &[ARCHIVED_ENTRY_ID.into(), "chat".into()]);
+        let mut projection = crate::native_chat_list::ChatListProjection::default();
+        projection.replace_snapshot([crate::model::Chat::new("chat".into(), "Chat".into())]);
+        projection.select("chat");
+        if valid_chat_highlight(&targets, account, ARCHIVED_ENTRY_ID, targets.revision()) {
+            projection.select(ARCHIVED_ENTRY_ID);
+        }
+        assert_eq!(projection.selected_id(), Some("chat"));
+    }
+
+    #[test]
+    fn stale_archive_activation_is_rejected_after_navigation_and_account_change() {
+        let mut targets = ChatTargets::default();
+        let a = AccountId::FIRST;
+        let b = AccountId(2);
+        let entry = vec![ARCHIVED_ENTRY_ID.into(), "chat".into()];
+        targets.sync(a, &entry);
+        let revision = targets.revision();
+        assert!(valid_archived_activation(&targets, a, revision));
+        targets.sync(a, &["chat".into()]);
+        assert!(!valid_archived_activation(&targets, a, revision));
+        targets.sync(a, &entry);
+        assert!(!valid_archived_activation(&targets, a, revision));
+        let revision = targets.revision();
+        targets.sync(b, &entry);
+        assert!(!valid_archived_activation(&targets, a, revision));
+    }
+
+    #[test]
+    fn archive_activation_before_calls_round_trip_is_rejected() {
+        let mut targets = ChatTargets::default();
+        let account = AccountId::FIRST;
+        targets.sync(account, &[ARCHIVED_ENTRY_ID.into(), "chat".into()]);
+        let mut calls_tab = false;
+        let queued_revision = targets.revision();
+        targets.switch_tab(&mut calls_tab, false);
+        assert!(valid_archived_activation(
+            &targets,
+            account,
+            queued_revision
+        ));
+        targets.switch_tab(&mut calls_tab, true);
+        assert!(calls_tab);
+        assert!(!valid_archived_activation(
+            &targets,
+            account,
+            queued_revision
+        ));
+        targets.switch_tab(&mut calls_tab, false);
+        assert!(!calls_tab);
+        assert!(!valid_archived_activation(
+            &targets,
+            account,
+            queued_revision
+        ));
+        assert!(valid_archived_activation(
+            &targets,
+            account,
+            targets.revision()
+        ));
+    }
+
+    #[test]
+    fn row_activation_rejects_calls_round_trip_and_removed_then_restored_chat() {
+        let mut targets = ChatTargets::default();
+        let account = AccountId::FIRST;
+        let ids = vec!["first".into(), "second".into()];
+        targets.sync(account, &ids);
+        let revision = targets.revision();
+        assert_eq!(
+            row_activation_position(&targets, account, "first", revision, false),
+            Some(0)
+        );
+        assert_eq!(
+            row_activation_position(&targets, account, "first", revision, true),
+            None
+        );
+        let mut calls_tab = false;
+        targets.switch_tab(&mut calls_tab, true);
+        targets.switch_tab(&mut calls_tab, false);
+        assert_eq!(
+            row_activation_position(&targets, account, "first", revision, calls_tab),
+            None
+        );
+        let revision = targets.revision();
+        targets.invalidate();
+        targets.sync(account, &ids);
+        assert_eq!(
+            row_activation_position(&targets, account, "first", revision, false),
+            None
+        );
+        let revision = targets.revision();
+        targets.sync(account, &["second".into()]);
+        targets.sync(account, &ids);
+        assert_eq!(
+            row_activation_position(&targets, account, "first", revision, false),
+            None
+        );
+        assert_eq!(
+            row_activation_position(&targets, account, "first", targets.revision(), false),
+            Some(0)
+        );
+        assert_eq!(
+            row_activation_position(&targets, AccountId(2), "first", targets.revision(), false),
+            None
+        );
+    }
+
+    #[test]
+    fn stale_highlight_cannot_select_reordered_or_other_account_chat() {
+        let mut targets = ChatTargets::default();
+        let a = AccountId::FIRST;
+        targets.sync(a, &["first".into(), "second".into()]);
+        let revision = targets.revision();
+        assert!(valid_chat_highlight(&targets, a, "first", revision));
+        targets.sync(a, &["second".into(), "first".into()]);
+        assert!(!valid_chat_highlight(&targets, a, "first", revision));
+        let revision = targets.revision();
+        targets.sync(AccountId(2), &["second".into(), "first".into()]);
+        assert!(!valid_chat_highlight(&targets, a, "first", revision));
     }
 }

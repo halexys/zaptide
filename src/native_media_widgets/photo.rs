@@ -161,6 +161,7 @@ pub fn build_album_widget(
     NativeMediaWidget {
         widget: root,
         decode_token,
+        sticker_sound: None,
     }
 }
 
@@ -197,7 +198,14 @@ fn album_download(
         .child(&icon)
         .width_request(56)
         .height_request(56)
-        .tooltip_text(format!("Download {} photos", downloads.len()))
+        .tooltip_text(
+            crate::i18n::ngettext(
+                "{count} photo to download",
+                "{count} photos to download",
+                downloads.len(),
+            )
+            .replace("{count}", &downloads.len().to_string()),
+        )
         .halign(gtk::Align::Center)
         .valign(gtk::Align::Center)
         .css_classes(["osd", "circular"])
@@ -276,7 +284,8 @@ fn append_photo_sized(
             | NativeMediaAction::OpenContact(_)
             | NativeMediaAction::MessageContact { .. }
             | NativeMediaAction::ViewPhotos { .. }
-            | NativeMediaAction::ViewVideo { .. },
+            | NativeMediaAction::ViewVideo { .. }
+            | NativeMediaAction::ToggleStickerSound { .. },
         )
         | None => {
             let spinner = adw::Spinner::builder()
@@ -376,7 +385,11 @@ pub(super) fn append_video(
             let button = gtk::Button::builder()
                 .child(&frame)
                 .halign(gtk::Align::Start)
-                .tooltip_text(if playable { "Play video" } else { "Open video" })
+                .tooltip_text(if playable {
+                    gettext("Play video")
+                } else {
+                    gettext("Open video")
+                })
                 .css_classes(["flat", "zaptide-photo-button"])
                 .build();
             button.update_property(&[gtk::accessible::Property::Label(&gettext("Play video"))]);
@@ -409,7 +422,8 @@ pub(super) fn append_video(
             | NativeMediaAction::OpenContact(_)
             | NativeMediaAction::MessageContact { .. }
             | NativeMediaAction::ViewPhotos { .. }
-            | NativeMediaAction::ViewVideo { .. },
+            | NativeMediaAction::ViewVideo { .. }
+            | NativeMediaAction::ToggleStickerSound { .. },
         )
         | None => {
             frame.add_overlay(
@@ -520,7 +534,9 @@ pub(super) fn document_card(
         Some(action @ NativeMediaAction::Download { .. }) => {
             let download = gtk::Button::builder()
                 .icon_name("folder-download-symbolic")
-                .tooltip_text(format!("Download ({})", crate::util::bytes(media.size)))
+                .tooltip_text(
+                    gettext("Download ({size})").replace("{size}", &crate::util::bytes(media.size)),
+                )
                 .valign(gtk::Align::Center)
                 .build();
             download.connect_clicked(move |_| on_action(action.clone()));
@@ -535,7 +551,8 @@ pub(super) fn document_card(
             | NativeMediaAction::OpenContact(_)
             | NativeMediaAction::MessageContact { .. }
             | NativeMediaAction::ViewPhotos { .. }
-            | NativeMediaAction::ViewVideo { .. },
+            | NativeMediaAction::ViewVideo { .. }
+            | NativeMediaAction::ToggleStickerSound { .. },
         )
         | None => actions.append(
             &adw::Spinner::builder()

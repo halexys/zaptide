@@ -358,6 +358,7 @@ fn maya_conversation() -> Vec<Message> {
         sender: ME.into(),
         from_me: true,
         emoji: "❤️".into(),
+        count: None,
     }];
     vec![
         message(
@@ -471,11 +472,13 @@ fn studio_conversation(assets: &Path) -> Vec<Message> {
             sender: ME.into(),
             from_me: true,
             emoji: "👍".into(),
+            count: None,
         },
         Reaction {
             sender: NOAH.into(),
             from_me: false,
             emoji: "🔥".into(),
+            count: None,
         },
     ];
     vec![
@@ -675,6 +678,9 @@ pub(super) fn start(
         });
     };
     open(MAYA, maya_conversation(), 1500);
+    if std::env::var_os("ZAPTIDE_DEMO_INTERACTIVE").is_some() {
+        return;
+    }
     let shot = |label: &'static str, at: u64| {
         let (window, directory, name) = (window.clone(), directory.clone(), name.clone());
         glib::timeout_add_local_once(Duration::from_millis(at), move || {

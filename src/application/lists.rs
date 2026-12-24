@@ -4,6 +4,34 @@ use crate::model::{CustomChatList, ListChangeKind, ListChangeOutcome};
 use relm4::adw;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ListMenuAvailability {
+    NotApplicable,
+    Ready,
+    Updating,
+    Unavailable,
+    Offline,
+}
+
+pub(super) fn list_menu_availability(
+    chat: &str,
+    connected: bool,
+    has_catalog: bool,
+    updating: bool,
+) -> ListMenuAvailability {
+    if !can_join_list(chat) {
+        ListMenuAvailability::NotApplicable
+    } else if !connected {
+        ListMenuAvailability::Offline
+    } else if has_catalog {
+        ListMenuAvailability::Ready
+    } else if updating {
+        ListMenuAvailability::Updating
+    } else {
+        ListMenuAvailability::Unavailable
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ListChoiceState {
     Available,
     Pending,
@@ -19,6 +47,7 @@ pub(super) enum ListChoiceState {
 pub(super) struct ListChoice {
     pub(super) id: String,
     pub(super) label: String,
+    pub(super) slot: Option<u8>,
     pub(super) state: ListChoiceState,
 }
 
@@ -33,13 +62,13 @@ pub(super) fn can_join_list(chat: &str) -> bool {
 /// The lists `chat` can be added to or already shows in, in the order the
 /// sidebar offers them: by name, unnamed first, then by id.
 pub(super) fn list_choices(lists: &[CustomChatList], chat: &str) -> Vec<ListChoice> {
-    let mut editable: Vec<_> = lists.iter().filter(|list| list.editable).collect();
-    editable.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-    editable
-        .into_iter()
+    lists
+        .iter()
+        .filter(|list| list.editable)
         .map(|list| ListChoice {
             id: list.id.clone(),
             label: super::sidebar::list_display_name(list.name.as_deref()),
+            slot: crate::model::list_color::list_color_slot(list.color),
             state: if list.pending_delete {
                 ListChoiceState::Deleting {
                     member: list.members.contains(chat),
@@ -71,18 +100,24 @@ fn change_toast(
         (ListChangeKind::AddChat, ListChangeOutcome::Confirmed) => {
             gettext("Added “{chat}” to “{list}”")
         }
-        (ListChangeKind::AddChat, ListChangeOutcome::Rejected) => {
-            gettext("Could not add “{chat}” to “{list}”")
-        }
+        (
+            ListChangeKind::AddChat,
+            ListChangeOutcome::Rejected
+            | ListChangeOutcome::NameTaken
+            | ListChangeOutcome::Conflict,
+        ) => gettext("Could not add “{chat}” to “{list}”"),
         (ListChangeKind::AddChat, ListChangeOutcome::Unavailable) => {
             gettext("Could not add “{chat}”: “{list}” is unavailable")
         }
         (ListChangeKind::RemoveChat, ListChangeOutcome::Confirmed) => {
             gettext("Removed “{chat}” from “{list}”")
         }
-        (ListChangeKind::RemoveChat, ListChangeOutcome::Rejected) => {
-            gettext("Could not remove “{chat}” from “{list}”")
-        }
+        (
+            ListChangeKind::RemoveChat,
+            ListChangeOutcome::Rejected
+            | ListChangeOutcome::NameTaken
+            | ListChangeOutcome::Conflict,
+        ) => gettext("Could not remove “{chat}” from “{list}”"),
         (ListChangeKind::RemoveChat, ListChangeOutcome::Unavailable) => {
             gettext("Could not remove “{chat}”: “{list}” is unavailable")
         }
@@ -111,8 +146,12 @@ impl NativeApplication {
     }
 
     pub(super) fn present_list_change_toast(&mut self, title: String) {
-        self.dismiss_list_change_toast();
         let toast = adw::Toast::builder().title(title).use_markup(false).build();
+        self.present_list_toast(toast);
+    }
+
+    pub(super) fn present_list_toast(&mut self, toast: adw::Toast) {
+        self.dismiss_list_change_toast();
         self.add_toast(toast.clone());
         self.list_change_toast = Some(toast);
     }
@@ -132,6 +171,34 @@ mod tests {
     use std::{collections::HashSet, sync::Arc};
 
     const CHAT: &str = "15550000002@s.whatsapp.net";
+
+    #[test]
+    fn menu_availability_distinguishes_eligibility_catalog_and_recovery() {
+        use ListMenuAvailability::*;
+        for connected in [false, true] {
+            for catalog in [false, true] {
+                for updating in [false, true] {
+                    assert_eq!(
+                        list_menu_availability("status@broadcast", connected, catalog, updating),
+                        NotApplicable
+                    );
+                    let expected = if !connected {
+                        Offline
+                    } else if catalog {
+                        Ready
+                    } else if updating {
+                        Updating
+                    } else {
+                        Unavailable
+                    };
+                    assert_eq!(
+                        list_menu_availability(CHAT, connected, catalog, updating),
+                        expected
+                    );
+                }
+            }
+        }
+    }
 
     fn list(
         id: &str,
@@ -174,6 +241,9 @@ mod tests {
                     .collect::<HashSet<_>>(),
             ),
             pending_delete: false,
+            pending_rename: None,
+            pending_creation_add: false,
+            ..Default::default()
         }
     }
 
@@ -205,6 +275,7 @@ mod tests {
             [ListChoice {
                 id: "kept".into(),
                 label: "Kept".into(),
+                slot: None,
                 state: ListChoiceState::Available
             }]
         );
@@ -278,10 +349,10 @@ mod tests {
         assert_eq!(
             order,
             [
-                ("z".to_owned(), "Unnamed list".to_owned()),
-                ("c".to_owned(), "Saturday".to_owned()),
-                ("a".to_owned(), "Sunday".to_owned()),
                 ("b".to_owned(), "Sunday".to_owned()),
+                ("z".to_owned(), "Unnamed list".to_owned()),
+                ("a".to_owned(), "Sunday".to_owned()),
+                ("c".to_owned(), "Saturday".to_owned()),
             ]
         );
     }

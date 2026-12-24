@@ -21,6 +21,7 @@ impl Worker {
     pub(super) fn ingest(&mut self, message: &Arc<wa::Message>, info: &MessageInfo) {
         // Contact and group statuses are not chat messages; see #27 and #233.
         if info.has_status_receipt_class() {
+            log::debug!("message with a status receipt class kept out of the chat transcript");
             return;
         }
         let chat = self.canonical(&info.source.chat);
@@ -64,6 +65,29 @@ impl Worker {
             self.learn_source(&info.source);
         }
         let chat = self.canonical(&info.source.chat);
+        let is_channel = crate::model::is_channel_id(&chat);
+        let live_id = if is_channel {
+            info.newsletter_server_id
+                .and_then(|server_id| {
+                    self.archive
+                        .message_id_by_server_id(&chat, server_id)
+                        .ok()
+                        .flatten()
+                })
+                .unwrap_or_else(|| info.id.to_string())
+        } else {
+            info.id.to_string()
+        };
+        if is_channel
+            && matches!(
+                info.edit,
+                whatsapp_rust::wacore::types::message::EditAttribute::AdminRevoke
+                    | whatsapp_rust::wacore::types::message::EditAttribute::SenderRevoke
+            )
+        {
+            self.confirm_revoke(&chat, &live_id);
+            return;
+        }
         let sender = if from_me {
             self.me()
         } else {
@@ -154,15 +178,23 @@ impl Worker {
                         && let Some(mut content) = classify(edited)
                     {
                         // Preserve downloaded media when updating a caption.
-                        if let Ok(Some(existing)) = self.archive.message(&chat, &target)
-                            && let (Some(new), Some(old)) =
-                                (content.media_mut(), existing.content.media())
+                        let Ok(Some(existing)) = self.archive.message(&chat, &target) else {
+                            return;
+                        };
+                        if is_channel && matches!(existing.content, Content::Revoked) {
+                            return;
+                        }
+                        if let (Some(new), Some(old)) =
+                            (content.media_mut(), existing.content.media())
                         {
                             new.path = old.path.clone();
                             // An edit carries no wrapper of its own.
                             new.view_once = old.view_once;
                         }
                         if let Ok(true) = self.archive.set_content(&chat, &target, &content, true) {
+                            if is_channel {
+                                self.record_channel_edit(&chat, &target);
+                            }
                             self.emit_message(&chat, &target);
                             self.emit_chat(&chat);
                         }
@@ -196,8 +228,14 @@ impl Worker {
         };
         let quoted = self.quoted_of(base);
         let mentions = self.mentions_of(&mentioned_of(base));
+        let edited = is_channel
+            && matches!(
+                info.edit,
+                whatsapp_rust::wacore::types::message::EditAttribute::AdminEdit
+                    | whatsapp_rust::wacore::types::message::EditAttribute::MessageEdit
+            );
         let row = Message {
-            id: info.id.to_string(),
+            id: live_id.clone(),
             chat: chat.clone(),
             sender,
             sender_name: if from_me {
@@ -217,7 +255,7 @@ impl Worker {
             read_at: None,
             quoted,
             reactions: Vec::new(),
-            edited: false,
+            edited,
             mentions,
             forwarded: forwarded_of(base),
             thumbnail: thumbnail_of(base),
@@ -230,7 +268,12 @@ impl Worker {
             push_name.as_deref(),
             base.get_ephemeral_expiration(),
         );
-        if is_poll {
+        if is_channel && let Some(server_id) = info.newsletter_server_id {
+            let _ = self
+                .archive
+                .set_message_server_id(&chat, &live_id, server_id);
+        }
+        if is_poll && !is_channel {
             self.pump_poll_votes();
         }
     }
@@ -321,22 +364,63 @@ impl Worker {
             let sender = message.sender.clone();
             self.remember_push_name(&sender, push_name);
         }
-        let is_new = self
+        let is_new = !self
             .archive
-            .message(&chat, &message.id)
-            .ok()
-            .flatten()
-            .is_none();
-        match self
-            .archive
-            .insert_message_with_expiry(&message, raw.as_deref(), expiration)
-        {
+            .has_message(&chat, &message.id)
+            .unwrap_or(false);
+        let saved = self.archive.atomic(|| {
+            let visible =
+                self.archive
+                    .insert_message_with_expiry(&message, raw.as_deref(), expiration)?;
+            if let Some(raw) = raw.as_deref() {
+                self.index_hd_image(&chat, &message.id, raw)?;
+            }
+            Ok(visible)
+        });
+        match saved {
             Ok(true) => {}
             Ok(false) => return,
             Err(error) => {
                 log::warn!("could not store a message: {error}");
                 return;
             }
+        }
+        if message.edited && crate::model::is_channel_id(&chat) {
+            self.record_channel_edit(&chat, &message.id);
+        }
+        // The standard photo keeps its place; its HD copy only adds to it.
+        if let Ok(Some(parent)) = self.archive.hd_image_parent_of(&message) {
+            self.emit_message(&chat, &parent);
+            if is_new
+                && !message.from_me
+                && !self.syncing
+                && self
+                    .archive
+                    .message(&chat, &parent)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|parent| matches!(parent.content, Content::Image { .. }))
+            {
+                self.emit(Event::HdArrived {
+                    chat: chat.clone(),
+                    id: message.id.clone(),
+                });
+            }
+            self.emit_chat(&chat);
+            return;
+        }
+        // A copy that came first is a photo with no sibling yet, and must not
+        // download on its own or notify.
+        let awaiting_photo = matches!(message.content, Content::Image { .. })
+            && matches!(self.archive.hd_image_claim(&chat, &message.id), Ok(Some(_)));
+        let replaced_copy = matches!(message.content, Content::Image { .. })
+            .then(|| self.archive.hd_image_child(&message).ok().flatten())
+            .flatten();
+        if let Some(id) = replaced_copy.as_ref() {
+            self.emit(Event::MessageDeleted {
+                chat: chat.clone(),
+                id: id.clone(),
+            });
         }
         if message.from_me
             && matches!(
@@ -371,6 +455,7 @@ impl Worker {
         let read_elsewhere = is_new && !message.from_me && self.read_elsewhere.take(&message.id);
         let unread = is_new
             && !message.from_me
+            && replaced_copy.is_none()
             && !read_elsewhere
             && self
                 .archive
@@ -406,7 +491,7 @@ impl Worker {
             .active_pin_targets(&chat, jiff::Timestamp::now().as_millisecond())
             .is_ok_and(|targets| targets.contains(&stored.id));
         // Notify only for live incoming messages, not history replay.
-        let incoming = (unread && !self.syncing).then(|| stored.clone());
+        let incoming = (unread && !self.syncing && !awaiting_photo).then(|| stored.clone());
         if !is_new
             && self
                 .archive

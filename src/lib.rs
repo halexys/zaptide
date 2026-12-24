@@ -35,9 +35,16 @@ pub(crate) mod glib_notifier;
 pub mod i18n;
 pub(crate) mod link_preview;
 pub mod logging;
+pub(crate) mod media_metadata;
 pub(crate) mod media_retention;
 pub(crate) mod message_window;
 pub(crate) mod model;
+#[cfg(feature = "benchmarks")]
+#[doc(hidden)]
+pub mod benchmark {
+    pub use crate::message_window::{ACTIVE_MESSAGE_LIMIT, trim_message_window};
+    pub use crate::model::Chat;
+}
 pub(crate) mod native_actions;
 pub(crate) mod native_attachments;
 pub(crate) mod native_background;
@@ -49,6 +56,7 @@ pub(crate) mod native_media_widgets;
 pub(crate) mod native_notifications;
 pub mod native_portals;
 pub mod native_preferences;
+pub(crate) mod native_sticker_sound;
 pub(crate) mod native_theme;
 pub(crate) mod native_transcript;
 pub(crate) mod native_tray;
@@ -63,4 +71,18 @@ pub mod settings;
 mod shared_resource;
 pub(crate) mod theme;
 pub(crate) mod util;
+pub(crate) mod video_probe;
+pub(crate) mod video_transcode;
 pub mod voice;
+
+#[cfg(test)]
+fn wayland_input(args: &[&str]) {
+    let status = std::process::Command::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/.github/tests/wayland-input.py"
+    ))
+    .args(args)
+    .status()
+    .expect("send input to the private compositor");
+    assert!(status.success(), "Wayland input failed: {args:?}");
+}

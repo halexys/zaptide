@@ -1,8 +1,23 @@
 //! Outbound attachment preparation, upload, and cache persistence.
 
+#[cfg(test)]
+use super::media_cache::{
+    chat_tag, download_staging_path_with, is_staging_name, is_upload_staging_name,
+    remove_stale_staging_files, rename_if_absent,
+};
+use super::media_cache::{promote_session_snapshot, snapshot_session_file, upload_staging_file};
 use super::*;
 
 pub(super) const THUMBNAIL_SIDE: u32 = 96;
+
+pub(super) struct FileSendRequest {
+    pub(super) paths: Vec<PathBuf>,
+    pub(super) documents: HashSet<PathBuf>,
+    pub(super) caption: Option<String>,
+    pub(super) quoting: Option<String>,
+    pub(super) mentions: Vec<String>,
+    pub(super) hd: bool,
+}
 
 pub(super) struct PastedImageRequest {
     pub(super) width: u32,
@@ -20,6 +35,13 @@ struct Prepared {
     data: PreparedData,
     mime: String,
     file_name: Option<String>,
+    audio: Option<PreparedAudio>,
+}
+
+struct PreparedAudio {
+    bytes: Vec<u8>,
+    mime: String,
+    seconds: Option<u32>,
 }
 
 enum PreparedData {
@@ -30,14 +52,32 @@ enum PreparedData {
 struct FileUploadSource {
     file: tempfile::NamedTempFile,
     len: u64,
+    progress: Option<Progress>,
 }
 
-fn upload_staging_file(directory: &Path) -> std::io::Result<tempfile::NamedTempFile> {
-    tempfile::Builder::new()
-        .prefix(".upload-")
-        .suffix(".tmp")
-        .rand_bytes(32)
-        .tempfile_in(directory)
+/// Receives how much of a send is done, from 0 to 1.
+type Progress = std::sync::Arc<dyn Fn(f64) + Send + Sync>;
+
+/// Maps one step of a send onto its share of the whole.
+fn progress_step(progress: &Progress, from: f64, to: f64) -> Progress {
+    let progress = progress.clone();
+    std::sync::Arc::new(move |done| progress(from + (to - from) * done))
+}
+
+struct CountingReader {
+    inner: std::fs::File,
+    read: u64,
+    len: u64,
+    progress: Progress,
+}
+
+impl std::io::Read for CountingReader {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = std::io::Read::read(&mut self.inner, buffer)?;
+        self.read += count as u64;
+        (self.progress)(self.read as f64 / self.len.max(1) as f64);
+        Ok(count)
+    }
 }
 
 impl whatsapp_rust::wacore::upload::UploadSource for FileUploadSource {
@@ -49,7 +89,15 @@ impl whatsapp_rust::wacore::upload::UploadSource for FileUploadSource {
         use std::io::Seek;
         let mut file = std::fs::File::open(self.file.path())?;
         file.seek(std::io::SeekFrom::Start(offset))?;
-        Ok(Box::new(file))
+        Ok(match &self.progress {
+            Some(progress) => Box::new(CountingReader {
+                inner: file,
+                read: offset,
+                len: self.len,
+                progress: progress.clone(),
+            }),
+            None => Box::new(file),
+        })
     }
 }
 
@@ -82,61 +130,15 @@ async fn encrypt_snapshot(
             .metadata()
             .map_err(|error| error.to_string())?
             .len();
-        Ok((FileUploadSource { file: output, len }, info))
+        let source = FileUploadSource {
+            file: output,
+            len,
+            progress: None,
+        };
+        Ok((source, info))
     })
     .await
     .map_err(|error| error.to_string())?
-}
-
-async fn snapshot_session_file(
-    source: &Path,
-    directory: &Path,
-    generation: u64,
-    current_generation: &AtomicU64,
-    cache_lock: &tokio::sync::Mutex<()>,
-) -> Result<tempfile::NamedTempFile, String> {
-    let staging = {
-        let _guard = cache_lock.lock().await;
-        if current_generation.load(Ordering::Acquire) != generation {
-            return Err(ACCOUNT_CHANGED.to_owned());
-        }
-        tokio::fs::create_dir_all(directory)
-            .await
-            .map_err(|error| error.to_string())?;
-        if current_generation.load(Ordering::Acquire) != generation {
-            return Err(ACCOUNT_CHANGED.to_owned());
-        }
-        upload_staging_file(directory).map_err(|error| error.to_string())?
-    };
-    let source = source.to_owned();
-    let staging = tokio::task::spawn_blocking(move || {
-        let mut input = std::fs::File::open(source)?;
-        let mut staging = staging;
-        std::io::copy(&mut input, staging.as_file_mut())?;
-        Ok::<_, std::io::Error>(staging)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-    .map_err(|error| error.to_string())?;
-    let _guard = cache_lock.lock().await;
-    if current_generation.load(Ordering::Acquire) != generation {
-        return Err(ACCOUNT_CHANGED.to_owned());
-    }
-    Ok(staging)
-}
-
-async fn promote_session_snapshot(
-    staging: tempfile::NamedTempFile,
-    destination: &Path,
-    generation: u64,
-    current_generation: &AtomicU64,
-    cache_lock: &tokio::sync::Mutex<()>,
-) -> Result<PathBuf, String> {
-    let _guard = cache_lock.lock().await;
-    if current_generation.load(Ordering::Acquire) != generation {
-        return Err(ACCOUNT_CHANGED.to_owned());
-    }
-    promote_download(staging.path(), destination, None).map_err(|error| error.to_string())
 }
 
 struct FileOutboundContext<'a> {
@@ -166,6 +168,33 @@ pub(super) fn encode_jpeg(image: &image::DynamicImage, quality: u8) -> Result<Ve
         .encode_image(&image.to_rgb8())
         .map_err(|error| error.to_string())?;
     Ok(bytes)
+}
+
+/// Longest side of a photo sent in standard quality.
+const PHOTO_MAX_SIDE: u32 = 1600;
+/// Longest side of a photo sent in HD.
+const PHOTO_HD_MAX_SIDE: u32 = 2560;
+
+/// Decodes a photo upright and no larger than `max_side`. Re-encoding the
+/// result drops the file's metadata, including any camera location.
+fn standard_photo<R: std::io::BufRead + std::io::Seek>(
+    reader: image::ImageReader<R>,
+    max_side: u32,
+) -> Result<image::DynamicImage, String> {
+    use image::ImageDecoder;
+    let mut decoder = reader
+        .with_guessed_format()
+        .map_err(|error| error.to_string())?
+        .into_decoder()
+        .map_err(|error| error.to_string())?;
+    let orientation = decoder.orientation().map_err(|error| error.to_string())?;
+    let mut decoded =
+        image::DynamicImage::from_decoder(decoder).map_err(|error| error.to_string())?;
+    decoded.apply_orientation(orientation);
+    if decoded.width().max(decoded.height()) > max_side {
+        decoded = decoded.resize(max_side, max_side, image::imageops::FilterType::Lanczos3);
+    }
+    Ok(decoded)
 }
 
 /// Builds the pre-download attachment thumbnail.
@@ -210,6 +239,7 @@ async fn prepare_voice(
         data: PreparedData::Bytes(bytes),
         mime,
         file_name: None,
+        audio: None,
     })
 }
 
@@ -222,24 +252,20 @@ async fn prepare_media(
     gif: bool,
 ) -> Result<Prepared, String> {
     let kind = mime.split('/').next().unwrap_or_default();
-    let is_picture = matches!(
-        mime,
-        "image/jpeg" | "image/png" | "image/webp" | "image/bmp" | "image/tiff"
-    );
+    let is_picture = crate::media_metadata::is_photo(mime);
     if is_picture {
-        let decoded = tokio::task::spawn_blocking({
-            let bytes = bytes.clone();
-            move || image::load_from_memory(&bytes).map_err(|error| error.to_string())
+        let (jpeg, width, height, thumbnail) = tokio::task::spawn_blocking(move || {
+            let reader = image::ImageReader::new(std::io::Cursor::new(bytes));
+            let decoded = standard_photo(reader, PHOTO_MAX_SIDE)?;
+            Ok::<_, String>((
+                encode_jpeg(&decoded, 88)?,
+                decoded.width(),
+                decoded.height(),
+                thumbnail_jpeg(&decoded),
+            ))
         })
         .await
         .map_err(|error| error.to_string())??;
-        let (width, height) = (decoded.width(), decoded.height());
-        let jpeg = if mime == "image/jpeg" {
-            bytes
-        } else {
-            encode_jpeg(&decoded, 88)?
-        };
-        let thumbnail = thumbnail_jpeg(&decoded);
         let upload = client
             .upload(jpeg.clone(), MediaType::Image, UploadOptions::default())
             .await
@@ -272,6 +298,7 @@ async fn prepare_media(
             data: PreparedData::Bytes(jpeg),
             mime: "image/jpeg".to_owned(),
             file_name: None,
+            audio: None,
         });
     }
     let size = bytes.len() as u64;
@@ -300,6 +327,7 @@ async fn prepare_media(
             data: PreparedData::Bytes(bytes),
             mime: mime_owned,
             file_name: file_name.map(str::to_owned),
+            audio: None,
         });
     }
     if kind == "audio" {
@@ -326,6 +354,7 @@ async fn prepare_media(
             data: PreparedData::Bytes(bytes),
             mime: mime_owned,
             file_name: file_name.map(str::to_owned),
+            audio: None,
         });
     }
     prepare_document(client, bytes, mime, file_name).await
@@ -365,6 +394,7 @@ async fn prepare_document(
         data: PreparedData::Bytes(bytes),
         mime: mime_owned,
         file_name: Some(name),
+        audio: None,
     })
 }
 
@@ -374,6 +404,7 @@ async fn prepare_streamed_file(
     mime: &str,
     file_name: Option<&str>,
     document: bool,
+    progress: Progress,
 ) -> Result<Prepared, String> {
     let kind = mime.split('/').next().unwrap_or_default();
     let media_type = if document {
@@ -385,7 +416,13 @@ async fn prepare_streamed_file(
             _ => MediaType::Document,
         }
     };
-    let (source, info) = encrypt_snapshot(&snapshot, media_type).await?;
+    let snapshot = if matches!(media_type, MediaType::Video | MediaType::Audio) {
+        scrub_snapshot(snapshot).await?
+    } else {
+        snapshot
+    };
+    let (mut source, info) = encrypt_snapshot(&snapshot, media_type).await?;
+    source.progress = Some(progress);
     let size = info.file_length;
     let upload = client
         .upload_stream(source, info, media_type)
@@ -453,7 +490,178 @@ async fn prepare_streamed_file(
         data: PreparedData::Snapshot(snapshot),
         mime,
         file_name,
+        audio: None,
     })
+}
+
+/// Removes personal metadata from our own copy of a video or audio file.
+async fn scrub_snapshot(
+    snapshot: tempfile::NamedTempFile,
+) -> Result<tempfile::NamedTempFile, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(snapshot.path())
+            .map_err(|error| error.to_string())?;
+        let length =
+            crate::media_metadata::scrub(&mut file).map_err(crate::media_metadata::failure)?;
+        file.set_len(length).map_err(|error| error.to_string())?;
+        Ok(snapshot)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+const CONVERT_FAILED: &str = "the video could not be converted";
+
+struct ChatVideo {
+    snapshot: tempfile::NamedTempFile,
+    mime: String,
+    /// Known only for converted files, whose picture is stored upright.
+    size: Option<(u32, u32)>,
+    seconds: Option<u32>,
+}
+
+/// Converts a chat video unless every client already plays it and it is no
+/// larger than the chosen quality.
+async fn prepare_chat_video(
+    snapshot: tempfile::NamedTempFile,
+    name: PathBuf,
+    mime: String,
+    hd: bool,
+    progress: Progress,
+) -> Result<ChatVideo, String> {
+    use crate::video_transcode::{Cut, Quality};
+    tokio::task::spawn_blocking(move || {
+        let quality = if hd { Quality::HD } else { Quality::STANDARD };
+        let duration = crate::video_probe::duration_seconds(snapshot.path());
+        let seconds = duration.map(|duration| duration.ceil() as u32);
+        if crate::video_transcode::fits_chat(snapshot.path(), &name, quality) {
+            progress(1.0);
+            return Ok(ChatVideo {
+                snapshot,
+                mime,
+                size: None,
+                seconds,
+            });
+        }
+        let directory = snapshot
+            .path()
+            .parent()
+            .ok_or("Missing staging directory")?;
+        let output = upload_staging_file(directory).map_err(|error| error.to_string())?;
+        let cut = Cut {
+            start: 0.0,
+            end: duration.map_or(86_400.0, |duration| duration + 1.0),
+            mute: false,
+            quality,
+        };
+        crate::video_transcode::transcode(
+            snapshot.path(),
+            output.path(),
+            cut,
+            &std::sync::atomic::AtomicBool::new(false),
+            |done| progress(done),
+        )
+        .map_err(|_| CONVERT_FAILED.to_owned())?;
+        let size = crate::video_transcode::picture_size(output.path());
+        Ok(ChatVideo {
+            snapshot: output,
+            mime: "video/mp4".to_owned(),
+            size,
+            seconds,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Longest side of the video preview kept for our own chat.
+const POSTER_SIDE: u32 = 480;
+
+/// A sent video's first picture, for the bubble here and on the other side.
+struct Poster {
+    /// Sent inside the message.
+    wire: Option<Vec<u8>>,
+    /// Kept in the archive; larger so the bubble stays sharp.
+    local: Option<Vec<u8>>,
+    size: (u32, u32),
+}
+
+async fn video_poster(path: PathBuf) -> Option<Poster> {
+    tokio::task::spawn_blocking(move || {
+        let picture = image::DynamicImage::ImageRgba8(crate::video_probe::poster(&path)?);
+        Some(Poster {
+            wire: thumbnail_jpeg(&picture),
+            local: encode_jpeg(&picture.thumbnail(POSTER_SIDE, POSTER_SIDE), 70).ok(),
+            size: (picture.width(), picture.height()),
+        })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// The row shown while a file is still being prepared and uploaded.
+fn upload_preview(
+    id: String,
+    chat: &str,
+    me: &str,
+    path: &Path,
+    document: bool,
+    caption: Option<String>,
+    quoted: Option<Quoted>,
+) -> Message {
+    let mime = attachment_mime(path);
+    let size = std::fs::metadata(path).map_or(0, |metadata| metadata.len());
+    let mut file = media(Some(&mime), Some(size), None, None);
+    file.path = Some(path.to_path_buf());
+    let kind = mime.split('/').next().unwrap_or_default();
+    let content = match kind {
+        "image" if !document && mime != "image/gif" => Content::Image {
+            caption,
+            media: file,
+        },
+        "video" if !document => Content::Video {
+            caption,
+            media: file,
+            seconds: None,
+            gif: false,
+        },
+        "audio" if !document => Content::Audio {
+            media: file,
+            seconds: None,
+            voice_note: false,
+            waveform: Vec::new(),
+        },
+        _ => Content::Document {
+            media: file,
+            file_name: path
+                .file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
+            caption,
+            pages: None,
+        },
+    };
+    Message {
+        id,
+        chat: chat.to_owned(),
+        sender: me.to_owned(),
+        sender_name: None,
+        from_me: true,
+        timestamp: crate::util::now(),
+        content,
+        status: Delivery::Pending,
+        delivered_at: None,
+        read_at: None,
+        quoted,
+        reactions: Vec::new(),
+        edited: false,
+        mentions: Vec::new(),
+        forwarded: false,
+        thumbnail: None,
+    }
 }
 
 struct PreparedPhoto {
@@ -465,32 +673,24 @@ struct PreparedPhoto {
 
 async fn transform_photo_snapshot(
     snapshot: tempfile::NamedTempFile,
-    jpeg: bool,
+    max_side: u32,
 ) -> Result<PreparedPhoto, String> {
     tokio::task::spawn_blocking(move || {
         let input = std::fs::File::open(snapshot.path()).map_err(|error| error.to_string())?;
-        let decoded = image::ImageReader::new(std::io::BufReader::new(input))
-            .with_guessed_format()
-            .map_err(|error| error.to_string())?
-            .decode()
-            .map_err(|error| error.to_string())?;
+        let reader = image::ImageReader::new(std::io::BufReader::new(input));
+        let decoded = standard_photo(reader, max_side)?;
         let (width, height) = (decoded.width(), decoded.height());
         let thumbnail = thumbnail_jpeg(&decoded);
-        let snapshot = if jpeg {
-            snapshot
-        } else {
-            let directory = snapshot
-                .path()
-                .parent()
-                .ok_or("Missing staging directory")?;
-            let mut output = upload_staging_file(directory).map_err(|error| error.to_string())?;
-            image::codecs::jpeg::JpegEncoder::new_with_quality(output.as_file_mut(), 88)
-                .encode_image(&decoded.to_rgb8())
-                .map_err(|error| error.to_string())?;
-            output
-        };
+        let directory = snapshot
+            .path()
+            .parent()
+            .ok_or("Missing staging directory")?;
+        let mut output = upload_staging_file(directory).map_err(|error| error.to_string())?;
+        image::codecs::jpeg::JpegEncoder::new_with_quality(output.as_file_mut(), 88)
+            .encode_image(&decoded.to_rgb8())
+            .map_err(|error| error.to_string())?;
         Ok(PreparedPhoto {
-            snapshot,
+            snapshot: output,
             width,
             height,
             thumbnail,
@@ -503,10 +703,12 @@ async fn transform_photo_snapshot(
 async fn prepare_streamed_photo(
     client: &Client,
     snapshot: tempfile::NamedTempFile,
-    jpeg: bool,
+    max_side: u32,
+    progress: Progress,
 ) -> Result<Prepared, String> {
-    let photo = transform_photo_snapshot(snapshot, jpeg).await?;
-    let (source, info) = encrypt_snapshot(&photo.snapshot, MediaType::Image).await?;
+    let photo = transform_photo_snapshot(snapshot, max_side).await?;
+    let (mut source, info) = encrypt_snapshot(&photo.snapshot, MediaType::Image).await?;
+    source.progress = Some(progress);
     let size = info.file_length;
     let upload = client
         .upload_stream(source, info, MediaType::Image)
@@ -540,6 +742,7 @@ async fn prepare_streamed_photo(
         data: PreparedData::Snapshot(photo.snapshot),
         mime: "image/jpeg".to_owned(),
         file_name: None,
+        audio: None,
     })
 }
 
@@ -586,11 +789,111 @@ async fn prepare_sticker(client: &Client, bytes: Vec<u8>) -> Result<Prepared, St
                 Some(height),
             ),
             animated,
+            audio: None,
         },
         thumbnail: None,
         data: PreparedData::Bytes(bytes),
         mime: "image/webp".to_owned(),
         file_name: None,
+        audio: None,
+    })
+}
+
+/// Uploads a WebP sticker plus its nested sound and builds the message with
+/// the `audioMessage` field set, so saved stickers keep their sound.
+async fn prepare_sticker_with_audio(
+    client: &Client,
+    bytes: Vec<u8>,
+    audio_bytes: Vec<u8>,
+    audio_mime: String,
+    audio_seconds: Option<u32>,
+) -> Result<Prepared, String> {
+    let (animated, width, height) = tokio::task::spawn_blocking({
+        let bytes = bytes.clone();
+        move || {
+            let decoder = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&bytes))
+                .map_err(|error| error.to_string())?;
+            let animated = decoder.has_animation();
+            let (width, height) = image::ImageDecoder::dimensions(&decoder);
+            Ok::<_, String>((animated, width, height))
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let upload = client
+        .upload(bytes.clone(), MediaType::Sticker, UploadOptions::default())
+        .await
+        .map_err(|error| error.to_string())?;
+    let audio_upload = client
+        .upload(
+            audio_bytes.clone(),
+            MediaType::Audio,
+            UploadOptions::default(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let audio_msg = audio_message(
+        audio_upload,
+        from_default!(AudioOptions {
+            mimetype: Some(audio_mime.clone()),
+            duration_seconds: audio_seconds,
+            ptt: Some(false),
+        }),
+    );
+    let nested = audio_msg
+        .audio_message
+        .as_option()
+        .cloned()
+        .ok_or_else(|| "Audio upload did not produce a message".to_owned())?;
+    let mut message = from_default!(wa::Message {
+        sticker_message: MessageField::some(from_default!(wa::message::StickerMessage {
+            url: Some(upload.url),
+            direct_path: Some(upload.direct_path),
+            media_key: Some(upload.media_key.to_vec()),
+            file_enc_sha256: Some(upload.file_enc_sha256.to_vec()),
+            file_sha256: Some(upload.file_sha256.to_vec()),
+            file_length: Some(upload.file_length),
+            mimetype: Some("image/webp".to_owned()),
+            media_key_timestamp: Some(upload.media_key_timestamp),
+            is_animated: Some(animated),
+            width: Some(width),
+            height: Some(height),
+        })),
+    });
+    if let Some(sticker) = message.sticker_message.as_option_mut() {
+        sticker.audio = Some(wa::message::sticker_message::Audio::AudioMessage(Box::new(
+            nested,
+        )));
+    }
+    Ok(Prepared {
+        message,
+        content: Content::Sticker {
+            media: media(
+                Some(&"image/webp".to_owned()),
+                Some(bytes.len() as u64),
+                Some(width),
+                Some(height),
+            ),
+            animated,
+            audio: Some(crate::model::StickerSound {
+                media: media(
+                    Some(&audio_mime),
+                    Some(audio_bytes.len() as u64),
+                    None,
+                    None,
+                ),
+                seconds: audio_seconds,
+            }),
+        },
+        thumbnail: None,
+        data: PreparedData::Bytes(bytes),
+        mime: "image/webp".to_owned(),
+        file_name: None,
+        audio: Some(PreparedAudio {
+            bytes: audio_bytes,
+            mime: audio_mime,
+            seconds: audio_seconds,
+        }),
     })
 }
 
@@ -678,6 +981,25 @@ async fn file_outbound(
     if let Some(media) = content.media_mut() {
         media.path = Some(path);
     }
+    // Persist a sticker sound next to its picture so playback and resends
+    // keep working. The image keeps its own destination by mime.
+    if let (Some(audio), Some(sound)) = (prepared.audio, content.sticker_audio_mut()) {
+        let audio_path = media_path(dir, chat, &id, &audio.mime, None);
+        write_session_cache_file(
+            dir,
+            &audio_path,
+            &audio.bytes,
+            session_generation,
+            session_generation_shared,
+            None,
+            session_cache_lock,
+        )
+        .await?;
+        sound.media.path = Some(audio_path);
+        sound.media.size = audio.bytes.len() as u64;
+        sound.media.mime = audio.mime;
+        sound.seconds = audio.seconds;
+    }
     let row = Message {
         id,
         chat: chat.to_owned(),
@@ -724,145 +1046,6 @@ pub(super) fn consume_attachment_reply(
     }
 }
 
-fn sanitize(id: &str) -> String {
-    id.chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
-        .collect()
-}
-
-/// Keep the cache name well under the 255-byte file name limit once the
-/// parts, the extension and a collision number are joined.
-const MAX_NAME_CHARS: usize = 120;
-const MAX_ID_CHARS: usize = 64;
-
-pub(super) fn media_path(
-    dir: &Path,
-    chat: &str,
-    id: &str,
-    mime: &str,
-    file_name: Option<&str>,
-) -> PathBuf {
-    let extension = extension_for(mime, file_name);
-    let capped = |text: &str, limit: usize| {
-        let mut text = sanitize(text);
-        text.truncate(limit);
-        text
-    };
-    let id = capped(id, MAX_ID_CHARS);
-    let stem = match file_name.and_then(|name| Path::new(name).file_stem()?.to_str()) {
-        Some(name) => format!("{id}-{}-{}", chat_tag(chat), capped(name, MAX_NAME_CHARS)),
-        None => format!("{}-{id}", capped(chat, MAX_ID_CHARS)),
-    };
-    dir.join(format!("{stem}.{extension}"))
-}
-
-/// Message ids are only unique per sender, so named documents carry a short
-/// digest of their chat to keep two chats from sharing a cache file.
-fn chat_tag(chat: &str) -> String {
-    use sha2::{Digest, Sha256};
-    hex::encode(&Sha256::digest(chat.as_bytes())[..4])
-}
-
-const PROMOTION_ATTEMPTS: usize = 100;
-
-/// Moves a finished download to `destination`. `recorded` is the path the
-/// archive already holds for this message: when it is `destination` or one
-/// of its numbered siblings, the file is this message's own and is replaced
-/// (as when two downloads of it overlap). Otherwise no existing file is
-/// replaced and a numbered name next to `destination` is used. Returns the
-/// path the download now lives at.
-pub(super) fn promote_download(
-    staged: &Path,
-    destination: &Path,
-    recorded: Option<&Path>,
-) -> std::io::Result<PathBuf> {
-    if let Some(own) = recorded.filter(|path| is_destination_or_sibling(path, destination)) {
-        std::fs::rename(staged, own)?;
-        return Ok(own.to_owned());
-    }
-    for attempt in 0..PROMOTION_ATTEMPTS {
-        let candidate = match attempt {
-            0 => destination.to_owned(),
-            n => numbered_path(destination, n),
-        };
-        match rename_no_replace(staged, &candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Err(std::io::ErrorKind::AlreadyExists.into())
-}
-
-fn numbered_path(path: &Path, n: usize) -> PathBuf {
-    let stem = path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy())
-        .unwrap_or_default();
-    let name = match path.extension() {
-        Some(extension) => format!("{stem}-{n}.{}", extension.to_string_lossy()),
-        None => format!("{stem}-{n}"),
-    };
-    path.with_file_name(name)
-}
-
-fn is_destination_or_sibling(path: &Path, destination: &Path) -> bool {
-    if path == destination {
-        return true;
-    }
-    if path.parent() != destination.parent() || path.extension() != destination.extension() {
-        return false;
-    }
-    let (Some(stem), Some(own)) = (
-        destination.file_stem().and_then(|stem| stem.to_str()),
-        path.file_stem().and_then(|stem| stem.to_str()),
-    ) else {
-        return false;
-    };
-    own.strip_prefix(stem)
-        .and_then(|rest| rest.strip_prefix('-'))
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|byte| byte.is_ascii_digit()))
-}
-
-fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
-    use rustix::io::Errno;
-    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
-        Ok(()) => Ok(()),
-        // Some filesystems (NFS, older FUSE) reject the flag; a hard link
-        // gives the same no-replace guarantee there.
-        Err(Errno::INVAL | Errno::NOSYS) => match std::fs::hard_link(from, to) {
-            Ok(()) => {
-                if std::fs::remove_file(from).is_err() {
-                    log::debug!("could not remove a staged download after linking it");
-                }
-                Ok(())
-            }
-            Err(error)
-                if matches!(
-                    Errno::from_io_error(&error),
-                    Some(Errno::PERM | Errno::NOTSUP | Errno::NOSYS)
-                ) =>
-            {
-                rename_if_absent(from, to)
-            }
-            Err(error) => Err(error),
-        },
-        Err(errno) => Err(errno.into()),
-    }
-}
-
-/// Last resort where the filesystem has neither the rename flag nor hard
-/// links (FAT, some FUSE mounts): not atomic, but it still never replaces
-/// a file that is already there when the check runs.
-fn rename_if_absent(from: &Path, to: &Path) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(to) {
-        Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::rename(from, to),
-        Err(error) => Err(error),
-    }
-}
-
 pub(super) fn attachment_mime(path: &Path) -> String {
     let is_rpm = path
         .extension()
@@ -877,185 +1060,16 @@ pub(super) fn attachment_mime(path: &Path) -> String {
         .to_string()
 }
 
-/// Keep staging names short and independent for overlapping downloads, even
-/// when both attempts fetch the same message payload. Stay in the destination
-/// directory so promotion can use an atomic rename.
-pub(super) fn download_staging_path(dir: &Path) -> Result<PathBuf, getrandom::Error> {
-    download_staging_path_with(dir, |bytes| getrandom::fill(bytes))
-}
-
-fn download_staging_path_with<E>(
-    dir: &Path,
-    fill: impl FnOnce(&mut [u8; 16]) -> Result<(), E>,
-) -> Result<PathBuf, E> {
-    let mut bytes = [0; 16];
-    fill(&mut bytes)?;
-    Ok(dir.join(format!(".download-{}.tmp", hex::encode(bytes))))
-}
-
-/// Staging files untouched for this long belong to a download that was
-/// interrupted, never to one still streaming in another instance.
-const STALE_STAGING_AGE: Duration = Duration::from_secs(60 * 60);
-
-/// Whether `name` is exactly what [`download_staging_path`] produces.
-fn is_staging_name(name: &std::ffi::OsStr) -> bool {
-    name.to_str()
-        .and_then(|name| name.strip_prefix(".download-"))
-        .and_then(|rest| rest.strip_suffix(".tmp"))
-        .is_some_and(|token| {
-            token.len() == 32
-                && token
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        })
-}
-
-fn is_upload_staging_name(name: &std::ffi::OsStr) -> bool {
-    name.to_str()
-        .and_then(|name| name.strip_prefix(".upload-"))
-        .and_then(|rest| rest.strip_suffix(".tmp"))
-        .is_some_and(|token| token.len() == 32 && token.bytes().all(|b| b.is_ascii_alphanumeric()))
-}
-
-/// Removes staging files that interrupted transfers left directly in `dir`:
-/// regular files only (a symlink is never followed or removed), named
-/// exactly like a staging file, last modified at least `max_age` before
-/// `now`. Returns how many were removed.
-pub(super) fn remove_stale_staging_files(
-    dir: &Path,
-    max_age: Duration,
-    now: std::time::SystemTime,
-) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            is_staging_name(&entry.file_name()) || is_upload_staging_name(&entry.file_name())
-        })
-        // DirEntry::file_type and DirEntry::metadata describe the entry
-        // itself and do not traverse symlinks.
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-        .filter(|entry| {
-            entry
-                .metadata()
-                .and_then(|metadata| metadata.modified())
-                .is_ok_and(|modified| now.duration_since(modified).is_ok_and(|age| age >= max_age))
-        })
-        .filter(|entry| std::fs::remove_file(entry.path()).is_ok())
-        .count()
-}
-
-/// Why a streamed download produced no staging file.
-#[derive(Debug)]
-pub(super) enum StagedDownload<E> {
-    /// The download itself failed, verification included.
-    Fetch(E),
-    /// The cache could not take the file, or the account changed.
-    Local(String),
-}
-
-const ACCOUNT_CHANGED: &str = "The linked account changed during the download";
-
-/// Streams a download into a new staging file at `path`. `fetch` receives
-/// the open file and returns it once the media is complete and verified; on
-/// any failure the staging file is removed. The cache lock is held only
-/// while the file is created and while the result is checked, not while the
-/// body streams, so a logout does not wait for a large download; a cleanup
-/// that runs meanwhile bumps the generation and the file is discarded.
-pub(super) async fn stream_session_cache_file<E, F, Fut>(
-    directory: &Path,
-    path: &Path,
-    generation: u64,
-    current_generation: &AtomicU64,
-    cache_lock: &tokio::sync::Mutex<()>,
-    fetch: F,
-) -> Result<PathBuf, StagedDownload<E>>
-where
-    F: FnOnce(std::fs::File) -> Fut,
-    Fut: std::future::Future<Output = Result<std::fs::File, E>>,
-{
-    let active = || current_generation.load(Ordering::Acquire) == generation;
-    let local = |error: std::io::Error| StagedDownload::Local(error.to_string());
-    let file = {
-        let _guard = cache_lock.lock().await;
-        if !active() {
-            return Err(StagedDownload::Local(ACCOUNT_CHANGED.to_owned()));
-        }
-        tokio::fs::create_dir_all(directory).await.map_err(local)?;
-        if !active() {
-            return Err(StagedDownload::Local(ACCOUNT_CHANGED.to_owned()));
-        }
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(local)?;
-        (RemoveOnDrop(Some(path)), file)
-    };
-    let (staging, file) = file;
-    let fetched = fetch(file).await;
-    let _guard = cache_lock.lock().await;
-    match fetched {
-        Ok(file) => {
-            drop(file);
-            if active() {
-                staging.disarm();
-                Ok(path.to_owned())
-            } else {
-                drop(staging);
-                Err(StagedDownload::Local(ACCOUNT_CHANGED.to_owned()))
-            }
-        }
-        Err(error) => {
-            drop(staging);
-            Err(StagedDownload::Fetch(error))
-        }
-    }
-}
-
-/// Removes a staging file unless the download it holds was kept, so a task
-/// dropped mid-download (a runtime shutting down) leaves no partial file.
-struct RemoveOnDrop<'a>(Option<&'a Path>);
-
-impl RemoveOnDrop<'_> {
-    fn disarm(mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for RemoveOnDrop<'_> {
-    fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
 impl Worker {
-    /// Clears staging files left by transfers that a crash or a quit cut
-    /// short, off the async threads.
-    pub(super) fn remove_stale_staging(&self) {
-        let dir = self.effective_media_dir();
-        tokio::task::spawn_blocking(move || {
-            let removed =
-                remove_stale_staging_files(&dir, STALE_STAGING_AGE, std::time::SystemTime::now());
-            if removed > 0 {
-                log::info!("removed {removed} interrupted transfer staging files");
-            }
-        });
-    }
-
-    pub(super) fn send_files(
-        &mut self,
-        chat: ChatId,
-        paths: Vec<PathBuf>,
-        documents: HashSet<PathBuf>,
-        caption: Option<String>,
-        quoting: Option<String>,
-        mentions: Vec<String>,
-    ) {
+    pub(super) fn send_files(&mut self, chat: ChatId, request: FileSendRequest) {
+        let FileSendRequest {
+            paths,
+            documents,
+            caption,
+            quoting,
+            mentions,
+            hd,
+        } = request;
         if paths.is_empty() {
             return;
         }
@@ -1089,16 +1103,67 @@ impl Worker {
             let mut quoted = quoted;
             let mut mentions = mentions;
             for (index, path) in paths.into_iter().enumerate() {
+                let id = client.generate_message_id().into_string();
+                let poster =
+                    if attachment_mime(&path).starts_with("video/") && !documents.contains(&path) {
+                        video_poster(path.clone()).await
+                    } else {
+                        None
+                    };
+                let mut preview = upload_preview(
+                    id.clone(),
+                    &chat,
+                    &me,
+                    &path,
+                    documents.contains(&path),
+                    caption.clone(),
+                    quoted.clone(),
+                );
+                if let Some(poster) = &poster {
+                    preview.thumbnail = poster.local.clone();
+                    if let Content::Video { media, .. } = &mut preview.content {
+                        media.width = Some(poster.size.0);
+                        media.height = Some(poster.size.1);
+                    }
+                }
+                let _ = Completion {
+                    generation: session_generation,
+                    done: Done::UploadStarted {
+                        row: Box::new(preview),
+                    },
+                }
+                .send(&commands);
+                let progress: Progress = {
+                    let commands = commands.clone();
+                    let (chat, id) = (chat.clone(), id.clone());
+                    let reported = std::sync::atomic::AtomicU8::new(0);
+                    std::sync::Arc::new(move |done: f64| {
+                        let percent = (done.clamp(0.0, 1.0) * 100.0) as u8;
+                        if reported.fetch_max(percent, Ordering::AcqRel) < percent {
+                            let _ = Completion {
+                                generation: session_generation,
+                                done: Done::UploadProgress {
+                                    chat: chat.clone(),
+                                    id: id.clone(),
+                                    percent,
+                                },
+                            }
+                            .send(&commands);
+                        }
+                    })
+                };
                 let outcome = async {
                     let mime = attachment_mime(&path);
                     let file_name = path
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned());
                     let document = documents.contains(&path);
-                    let picture = matches!(
-                        mime.as_str(),
-                        "image/jpeg" | "image/png" | "image/webp" | "image/bmp" | "image/tiff"
-                    );
+                    let picture = crate::media_metadata::is_photo(&mime);
+                    // A photo that cannot be re-encoded would keep its
+                    // metadata, so it only goes out as a document.
+                    if !document && !picture && mime.starts_with("image/") && mime != "image/gif" {
+                        return Err(crate::media_metadata::REFUSED.to_owned());
+                    }
                     let snapshot = snapshot_session_file(
                         &path,
                         &dir,
@@ -1108,7 +1173,52 @@ impl Worker {
                     )
                     .await?;
                     let prepared = if picture && !document {
-                        prepare_streamed_photo(&client, snapshot, mime == "image/jpeg").await?
+                        let side = if hd {
+                            PHOTO_HD_MAX_SIDE
+                        } else {
+                            PHOTO_MAX_SIDE
+                        };
+                        prepare_streamed_photo(&client, snapshot, side, progress.clone()).await?
+                    } else if mime.starts_with("video/") && !document {
+                        // Converting, when needed, is the first half.
+                        let video = prepare_chat_video(
+                            snapshot,
+                            path.clone(),
+                            mime,
+                            hd,
+                            progress_step(&progress, 0.0, 0.5),
+                        )
+                        .await?;
+                        let name = path
+                            .with_extension(super::extension_for(&video.mime, None))
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned());
+                        let mut prepared = prepare_streamed_file(
+                            &client,
+                            video.snapshot,
+                            &video.mime,
+                            name.as_deref(),
+                            false,
+                            progress_step(&progress, 0.5, 1.0),
+                        )
+                        .await?;
+                        // An unconverted file keeps the size of the original.
+                        let size = video.size.or(poster.as_ref().map(|poster| poster.size));
+                        if let Some(message) = prepared.message.video_message.as_option_mut() {
+                            message.seconds = video.seconds;
+                            message.width = size.map(|size| size.0);
+                            message.height = size.map(|size| size.1);
+                            message.jpeg_thumbnail =
+                                poster.as_ref().and_then(|poster| poster.wire.clone());
+                        }
+                        if let Content::Video { media, seconds, .. } = &mut prepared.content {
+                            media.width = size.map(|size| size.0);
+                            media.height = size.map(|size| size.1);
+                            *seconds = video.seconds;
+                        }
+                        prepared.thumbnail =
+                            poster.as_ref().and_then(|poster| poster.local.clone());
+                        prepared
                     } else {
                         prepare_streamed_file(
                             &client,
@@ -1116,6 +1226,7 @@ impl Worker {
                             &mime,
                             file_name.as_deref(),
                             document,
+                            progress.clone(),
                         )
                         .await?
                     };
@@ -1130,7 +1241,7 @@ impl Worker {
                             session_cache_lock: &session_cache_lock,
                         },
                         FileOutboundRequest {
-                            id: None,
+                            id: Some(id.clone()),
                             prepared,
                             caption: caption.clone(),
                             mentions: mentions.clone(),
@@ -1156,6 +1267,15 @@ impl Worker {
                         }
                         .send(&commands)
                         .is_ok();
+                        // Queued after the row, which replaces the preview.
+                        let _ = Completion {
+                            generation: session_generation,
+                            done: Done::UploadEnded {
+                                chat: chat.clone(),
+                                id,
+                            },
+                        }
+                        .send(&commands);
                         let success = queued && sent_rx.recv().await.unwrap_or(false);
                         consume_attachment_reply(
                             success,
@@ -1178,7 +1298,23 @@ impl Worker {
                         }
                         .send(&commands);
                     }
-                    Err(_) => {
+                    Err(error) => {
+                        let _ = Completion {
+                            generation: session_generation,
+                            done: Done::UploadEnded {
+                                chat: chat.clone(),
+                                id,
+                            },
+                        }
+                        .send(&commands);
+                        let converting = error == CONVERT_FAILED;
+                        if converting || error == crate::media_metadata::REFUSED {
+                            let _ = Completion {
+                                generation: session_generation,
+                                done: Done::AttachmentRefused { converting },
+                            }
+                            .send(&commands);
+                        }
                         let _ = Completion {
                             generation: session_generation,
                             done: Done::AttachmentCompleted {
@@ -1362,11 +1498,38 @@ impl Worker {
         let session_cache_lock = self.session_cache_lock.clone();
         let dir = self.effective_media_dir();
         let me = self.me();
+        let saved_audio: Option<(PathBuf, String, Option<u32>)> = self
+            .archive
+            .sticker_audio_for_image(&path)
+            .ok()
+            .flatten()
+            .and_then(|sound| {
+                sound
+                    .media
+                    .path
+                    .clone()
+                    .filter(|path| path.is_file())
+                    .map(|path| (path, sound.media.mime.clone(), sound.seconds))
+            })
+            .or_else(|| {
+                (path.parent() == Some(self.dirs.saved_sticker_dir().as_path()))
+                    .then(|| super::stickers::sticker_audio_sidecar(&path))
+                    .flatten()
+                    .map(|(path, mime)| (path, mime, None))
+            });
         // Show the sticker at once, as text sends do; the upload fills in
         // the same row, or marks it failed.
         let id = client.generate_message_id().into_string();
         let mut preview = media(Some(&"image/webp".to_owned()), None, None, None);
         preview.path = Some(path.clone());
+        let preview_audio = saved_audio.as_ref().map(|(path, mime, seconds)| {
+            let mut audio_media = media(Some(mime), None, None, None);
+            audio_media.path = Some(path.clone());
+            crate::model::StickerSound {
+                media: audio_media,
+                seconds: *seconds,
+            }
+        });
         self.store_message(
             Message {
                 id: id.clone(),
@@ -1378,6 +1541,7 @@ impl Worker {
                 content: Content::Sticker {
                     media: preview,
                     animated: false,
+                    audio: preview_audio,
                 },
                 status: Delivery::Pending,
                 delivered_at: None,
@@ -1397,7 +1561,22 @@ impl Worker {
                 let bytes = tokio::fs::read(&path)
                     .await
                     .map_err(|error| error.to_string())?;
-                let prepared = prepare_sticker(&client, bytes).await?;
+                let prepared = match saved_audio {
+                    Some((audio_path, audio_mime, audio_seconds)) => {
+                        let audio_bytes = tokio::fs::read(&audio_path)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        prepare_sticker_with_audio(
+                            &client,
+                            bytes,
+                            audio_bytes,
+                            audio_mime,
+                            audio_seconds,
+                        )
+                        .await?
+                    }
+                    None => prepare_sticker(&client, bytes).await?,
+                };
                 file_outbound(
                     FileOutboundContext {
                         client: &client,
@@ -1474,285 +1653,6 @@ impl Worker {
                 false
             }
         }
-    }
-
-    pub(super) fn send_text(
-        &mut self,
-        chat: ChatId,
-        text: String,
-        quoting: Option<String>,
-        mentions: Vec<String>,
-        link_preview: Option<crate::model::LinkPreview>,
-    ) {
-        let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(&chat)) else {
-            self.emit(Event::Error("Not connected to WhatsApp".to_owned()));
-            self.emit(Event::Sent {
-                chat,
-                success: false,
-            });
-            return;
-        };
-        let (context, quoted_row) = self.quote_context(&chat, quoting.as_deref());
-        let mut message = outgoing_text(text.clone(), context, &mentions);
-        let expiration = self.apply_ephemeral(&chat, &mut message);
-        let mut link_preview =
-            link_preview.filter(|preview| link_preview::matches_text(&text, preview));
-        let thumbnail = link_preview
-            .as_mut()
-            .and_then(|preview| preview.thumbnail.take());
-        if let Some(preview) = &link_preview {
-            message = with_link_preview(
-                message,
-                &text,
-                preview.clone(),
-                thumbnail.clone(),
-                expiration,
-            );
-        }
-        let mentions = self.mentions_of(&mentions);
-        let id = client.generate_message_id().into_string();
-        let session_generation = self.session_generation;
-        let session_generation_shared = self.session_generation_shared.clone();
-        let row = Message {
-            id: id.clone(),
-            chat: chat.clone(),
-            sender: self.me(),
-            sender_name: None,
-            from_me: true,
-            timestamp: crate::util::now(),
-            content: link_preview.as_ref().map_or_else(
-                || Content::text(text.clone()),
-                |preview| Content::Text {
-                    text: text.clone(),
-                    preview: Some(preview.clone()),
-                },
-            ),
-            status: Delivery::Pending,
-            delivered_at: None,
-            read_at: None,
-            quoted: quoted_row,
-            reactions: Vec::new(),
-            edited: false,
-            mentions,
-            forwarded: false,
-            thumbnail,
-        };
-        self.store_message_with_expiry(row, Some(message.encode_to_vec()), None, expiration);
-        let session = OutgoingSession {
-            client,
-            commands: self.commands.clone(),
-            generation: session_generation,
-            generation_shared: session_generation_shared,
-        };
-        tokio::spawn(
-            async move { send_outgoing(session, chat, jid, id, message, expiration).await },
-        );
-    }
-
-    pub(super) fn set_link_previews(&self, enabled: bool) {
-        let Some(client) = self.client.clone() else {
-            self.emit(Event::Error("Not connected to WhatsApp".to_owned()));
-            return;
-        };
-        tokio::spawn(async move {
-            if let Err(error) = client
-                .app_state_settings()
-                .set_link_previews_disabled(!enabled)
-                .await
-            {
-                log::warn!("link-preview setting was not synced: {error}");
-            }
-        });
-    }
-
-    /// Answers a buttons or list message with one of its choices. The wire
-    /// message is a `ButtonsResponseMessage` or `ListResponseMessage`; the
-    /// local row and its archived body are a plain reply quoting the
-    /// original, which is what the user sees.
-    /// Builds protocol context and archive metadata for an available quoted message.
-    pub(super) fn quote_context(
-        &self,
-        chat: &ChatId,
-        quoting: Option<&str>,
-    ) -> (Option<wa::ContextInfo>, Option<Quoted>) {
-        let Some((context, row)) = quoting.and_then(|id| {
-            let raw = self.archive.raw(chat, id).ok().flatten()?;
-            let quoted = wa::Message::decode_from_slice(&raw).ok()?;
-            let row = self.archive.message(chat, id).ok().flatten()?;
-            let jid = Self::jid_of(chat)?;
-            let sender = Self::jid_of(&row.sender).unwrap_or_else(|| jid.clone());
-            let context = whatsapp_rust::wacore::proto_helpers::build_quote_context_with_info(
-                row.id.clone(),
-                &sender,
-                &jid,
-                &jid,
-                &quoted,
-            );
-            Some((context, row))
-        }) else {
-            return (None, None);
-        };
-        let quoted = Quoted {
-            mentions: row.mentions.clone(),
-            id: row.id,
-            sender_name: if row.from_me {
-                Some("You".to_owned())
-            } else {
-                row.sender_name
-                    .clone()
-                    .or_else(|| self.name_for(&row.sender))
-            },
-            sender: row.sender,
-            summary: row.content.summary(),
-        };
-        (Some(context), Some(quoted))
-    }
-
-    pub(super) fn forward_message(
-        &mut self,
-        from_chat: ChatId,
-        message_id: String,
-        to_chat: ChatId,
-        copy: bool,
-    ) {
-        let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(&to_chat)) else {
-            self.emit(Event::Error("Not connected to WhatsApp".to_owned()));
-            return;
-        };
-        let Ok(Some(source)) = self.archive.message(&from_chat, &message_id) else {
-            self.emit(Event::Error(
-                "This message is not stored on this computer".to_owned(),
-            ));
-            return;
-        };
-        if matches!(
-            source.content,
-            Content::Revoked
-                | Content::System { .. }
-                | Content::Unsupported { .. }
-                | Content::Call { .. }
-                | Content::Poll { .. }
-                | Content::Buttons { .. }
-                | Content::List { .. }
-                | Content::Template { .. }
-        ) {
-            self.emit(Event::Error("This message cannot be forwarded".to_owned()));
-            return;
-        }
-        let Ok(Some(raw)) = self.archive.raw(&from_chat, &message_id) else {
-            self.emit(Event::Error(
-                "The original message data is not available to forward".to_owned(),
-            ));
-            return;
-        };
-        let Ok(original) = wa::Message::decode_from_slice(&raw) else {
-            self.emit(Event::Error(
-                "The original message data could not be read".to_owned(),
-            ));
-            return;
-        };
-        // whatsapp-rust owns the forwarding rules: unwrap transient wrappers,
-        // strip quote chains and secrets, and retain reusable media metadata.
-        let (mut message, expiration) =
-            outgoing_forward(&original, self.ephemeral_expiration(&to_chat));
-        if copy {
-            unmark_forwarded(&mut message);
-        }
-        let id = client.generate_message_id().into_string();
-        let session_generation = self.session_generation;
-        let session_generation_shared = self.session_generation_shared.clone();
-        let mentions = self.mentions_of(&mentioned_of(&message));
-        let thumbnail = thumbnail_of(&message).or_else(|| {
-            source
-                .thumbnail
-                .clone()
-                .filter(|bytes| crate::native_media::is_inline_thumbnail(bytes))
-        });
-        let mut row = forwarded_row(
-            source,
-            to_chat.clone(),
-            self.me(),
-            id.clone(),
-            crate::util::now(),
-            mentions,
-            thumbnail,
-        );
-        row.forwarded = !copy;
-        self.store_message_with_expiry(row, Some(message.encode_to_vec()), None, expiration);
-        self.forward_tails.retain(|_, send| !send.is_finished());
-        let previous = self.forward_tails.remove(&to_chat);
-        let destination = to_chat.clone();
-        let send = send_outgoing(
-            OutgoingSession {
-                client,
-                commands: self.commands.clone(),
-                generation: session_generation,
-                generation_shared: session_generation_shared,
-            },
-            to_chat,
-            jid,
-            id,
-            message,
-            expiration,
-        );
-        let tail = tokio::spawn(async move {
-            if let Some(previous) = previous {
-                let _ = previous.await;
-            }
-            send.await
-        });
-        self.forward_tails.insert(destination, tail);
-    }
-}
-
-impl Worker {
-    pub(super) fn edit_text(
-        &mut self,
-        chat: ChatId,
-        id: String,
-        text: String,
-        mentions: Vec<String>,
-    ) {
-        let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(&chat)) else {
-            self.emit(Event::Error("Not connected to WhatsApp".to_owned()));
-            self.emit(Event::Edited {
-                chat,
-                id,
-                success: false,
-            });
-            return;
-        };
-        let content = Content::text(text.clone());
-        let mention_rows = self.mentions_of(&mentions);
-        let mut message = outgoing_text(text, None, &mentions);
-        self.apply_ephemeral(&chat, &mut message);
-        let commands = self.commands.clone();
-        let events = self.events.clone();
-        let waker = self.waker.clone();
-        let session_generation = self.session_generation;
-        let session_generation_shared = self.session_generation_shared.clone();
-        tokio::spawn(async move {
-            let success = client
-                .edit_message_raw(jid, id.clone(), message, Default::default())
-                .await
-                .is_ok();
-            let _ = Completion {
-                generation: session_generation,
-                done: Done::Edited {
-                    chat: chat.clone(),
-                    id,
-
-                    success,
-                    content,
-                    mentions: mention_rows,
-                },
-            }
-            .send(&commands);
-            if !success && session_generation_shared.load(Ordering::Acquire) == session_generation {
-                let _ = events.send(Event::Error("Could not edit the message".to_owned()));
-                waker.wake();
-            }
-        });
     }
 }
 
@@ -2055,37 +1955,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn photo_snapshot_preserves_jpeg_and_transcodes_png() {
+    async fn sent_photos_are_reencoded_upright_without_metadata() {
         let dir = tempfile::tempdir().unwrap();
         let image = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
             7,
             5,
             image::Rgb([12, 34, 56]),
         ));
-        let jpeg = encode_jpeg(&image, 88).unwrap();
-        let jpeg_path = dir.path().join("image.jpg");
-        let png_path = dir.path().join("image.png");
-        std::fs::write(&jpeg_path, &jpeg).unwrap();
-        image.save(&png_path).unwrap();
+        // A synthetic EXIF block asking for a quarter turn.
+        let exif = b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        let plain = encode_jpeg(&image, 88).unwrap();
+        let mut tagged = plain[..2].to_vec();
+        tagged.extend_from_slice(&[0xff, 0xe1, 0, exif.len() as u8 + 2]);
+        tagged.extend_from_slice(exif);
+        tagged.extend_from_slice(&plain[2..]);
+        let path = dir.path().join("image.jpg");
+        std::fs::write(&path, &tagged).unwrap();
         let generation = AtomicU64::new(1);
         let lock = tokio::sync::Mutex::new(());
-        for (path, is_jpeg) in [(&jpeg_path, true), (&png_path, false)] {
-            let snapshot = snapshot_session_file(path, dir.path(), 1, &generation, &lock)
-                .await
-                .unwrap();
-            let original_staging = snapshot.path().to_owned();
-            let photo = transform_photo_snapshot(snapshot, is_jpeg).await.unwrap();
-            assert_eq!((photo.width, photo.height), (7, 5));
-            assert!(photo.thumbnail.is_some());
-            let transformed = std::fs::read(photo.snapshot.path()).unwrap();
-            if is_jpeg {
-                assert_eq!(transformed, jpeg);
-            } else {
-                assert_eq!(transformed, encode_jpeg(&image, 88).unwrap());
-                assert!(!original_staging.exists());
-            }
-            assert_eq!(image::load_from_memory(&transformed).unwrap().width(), 7);
-        }
+        let snapshot = snapshot_session_file(&path, dir.path(), 1, &generation, &lock)
+            .await
+            .unwrap();
+        let photo = transform_photo_snapshot(snapshot, PHOTO_MAX_SIDE)
+            .await
+            .unwrap();
+        assert_eq!((photo.width, photo.height), (5, 7));
+        assert!(photo.thumbnail.is_some());
+        let sent = std::fs::read(photo.snapshot.path()).unwrap();
+        assert!(!sent.windows(4).any(|window| window == b"Exif"));
+    }
+
+    #[test]
+    fn large_photos_are_reduced_to_standard_quality() {
+        let image = image::DynamicImage::ImageRgb8(image::RgbImage::new(3200, 1200));
+        let bytes = encode_jpeg(&image, 88).unwrap();
+        let reader = image::ImageReader::new(std::io::Cursor::new(bytes));
+        let reduced = standard_photo(reader, PHOTO_MAX_SIDE).unwrap();
+        assert_eq!((reduced.width(), reduced.height()), (1600, 600));
     }
 
     #[tokio::test]
@@ -2256,5 +2162,176 @@ mod tests {
             ),
             0
         );
+    }
+
+    /// An H.264 MP4 without sound, or `None` where the encoder is not installed.
+    fn synthetic_mp4(directory: &Path, width: u32, height: u32) -> Option<PathBuf> {
+        use gstreamer::prelude::*;
+        let path = directory.join(format!("clip-{width}x{height}.mp4"));
+        let built = gstreamer::init().is_ok()
+            && gstreamer::parse::launch(&format!(
+                "videotestsrc num-buffers=10 \
+                 ! video/x-raw,width={width},height={height},framerate=10/1 \
+                 ! openh264enc ! h264parse ! mp4mux ! filesink location={}",
+                path.display()
+            ))
+            .is_ok_and(|pipeline| {
+                let finished = pipeline.set_state(gstreamer::State::Playing).is_ok()
+                    && pipeline
+                        .bus()
+                        .and_then(|bus| {
+                            bus.timed_pop_filtered(
+                                gstreamer::ClockTime::from_seconds(20),
+                                &[gstreamer::MessageType::Eos, gstreamer::MessageType::Error],
+                            )
+                        })
+                        .is_some_and(|message| {
+                            matches!(message.view(), gstreamer::MessageView::Eos(_))
+                        });
+                let _ = pipeline.set_state(gstreamer::State::Null);
+                finished
+            });
+        if !built {
+            assert!(std::env::var_os("ZAPTIDE_REQUIRE_GST").is_none());
+        }
+        built.then_some(path)
+    }
+
+    fn staged(directory: &Path, bytes: &[u8]) -> tempfile::NamedTempFile {
+        let staging = upload_staging_file(directory).unwrap();
+        std::fs::write(staging.path(), bytes).unwrap();
+        staging
+    }
+
+    fn recorded() -> (Progress, std::sync::Arc<std::sync::Mutex<Vec<f64>>>) {
+        let seen = std::sync::Arc::<std::sync::Mutex<Vec<f64>>>::default();
+        let sink = seen.clone();
+        let progress: Progress = std::sync::Arc::new(move |done| sink.lock().unwrap().push(done));
+        (progress, seen)
+    }
+
+    #[test]
+    fn upload_progress_covers_only_its_share_of_the_send() {
+        use whatsapp_rust::wacore::upload::UploadSource;
+        let dir = tempfile::tempdir().unwrap();
+        let (progress, seen) = recorded();
+        let source = FileUploadSource {
+            file: staged(dir.path(), b"0123456789"),
+            len: 10,
+            progress: Some(progress_step(&progress, 0.5, 1.0)),
+        };
+        let mut rest = Vec::new();
+        std::io::Read::read_to_end(&mut source.reader_from(4).unwrap(), &mut rest).unwrap();
+        assert_eq!(rest, b"456789");
+        assert_eq!(source.len(), 10);
+        assert_eq!(seen.lock().unwrap().last(), Some(&1.0));
+        assert!(seen.lock().unwrap().iter().all(|done| *done >= 0.5));
+    }
+
+    #[test]
+    fn photos_are_shrunk_to_the_requested_side() {
+        let picture = image::DynamicImage::new_rgb8(400, 200);
+        let bytes = encode_jpeg(&picture, 80).unwrap();
+        let read = |side| {
+            standard_photo(
+                image::ImageReader::new(std::io::Cursor::new(bytes.clone())),
+                side,
+            )
+            .unwrap()
+        };
+        assert_eq!((read(100).width(), read(100).height()), (100, 50));
+        assert_eq!(read(1000).width(), 400);
+        let broken = image::ImageReader::new(std::io::Cursor::new(b"not a picture".to_vec()));
+        assert!(standard_photo(broken, 100).is_err());
+    }
+
+    #[tokio::test]
+    async fn media_snapshots_are_scrubbed_or_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tagged = b"ID3\x04\0\0\0\0\0\x06secret".to_vec();
+        tagged.extend_from_slice(&[0xff, 0xfb, 1, 2, 3]);
+        let cleaned = scrub_snapshot(staged(dir.path(), &tagged)).await.unwrap();
+        let bytes = std::fs::read(cleaned.path()).unwrap();
+        assert!(!bytes.windows(6).any(|window| window == b"secret"));
+        let refused = scrub_snapshot(staged(dir.path(), b"unknown container")).await;
+        assert_eq!(refused.err().unwrap(), crate::media_metadata::REFUSED);
+    }
+
+    #[test]
+    fn rows_for_files_still_uploading_match_how_they_will_be_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let row = |name: &str, document: bool| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"synthetic").unwrap();
+            upload_preview("id".into(), "chat", "me", &path, document, None, None)
+        };
+        assert!(matches!(row("a.png", false).content, Content::Image { .. }));
+        assert!(matches!(row("a.mp4", false).content, Content::Video { .. }));
+        assert!(matches!(row("a.mp3", false).content, Content::Audio { .. }));
+        assert!(matches!(
+            row("a.gif", false).content,
+            Content::Document { .. }
+        ));
+        assert!(matches!(
+            row("a.png", true).content,
+            Content::Document { .. }
+        ));
+        let pending = row("a.pdf", false);
+        assert_eq!(pending.status, Delivery::Pending);
+        assert!(pending.from_me);
+        assert_eq!(pending.content.media().map(|media| media.size), Some(9));
+    }
+
+    #[tokio::test]
+    async fn chat_videos_are_converted_only_when_they_do_not_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (Some(small), Some(large)) = (
+            synthetic_mp4(dir.path(), 320, 240),
+            synthetic_mp4(dir.path(), 1280, 720),
+        ) else {
+            return;
+        };
+        let (progress, seen) = recorded();
+
+        let fits = prepare_chat_video(
+            staged(dir.path(), &std::fs::read(&small).unwrap()),
+            small.clone(),
+            "video/mp4".into(),
+            false,
+            progress.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fits.size, None);
+        assert_eq!(fits.seconds, Some(1));
+        assert_eq!(seen.lock().unwrap().last(), Some(&1.0));
+
+        let converted = prepare_chat_video(
+            staged(dir.path(), &std::fs::read(&large).unwrap()),
+            large.with_extension("mov"),
+            "video/quicktime".into(),
+            false,
+            progress.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(converted.mime, "video/mp4");
+        let (width, height) = converted.size.unwrap();
+        assert!(width.max(height) < 1280);
+
+        let broken = prepare_chat_video(
+            staged(dir.path(), b"not a video"),
+            dir.path().join("broken.mp4"),
+            "video/mp4".into(),
+            true,
+            progress,
+        )
+        .await;
+        assert_eq!(broken.err().unwrap(), CONVERT_FAILED);
+
+        let poster = video_poster(small).await.unwrap();
+        assert_eq!(poster.size, (320, 240));
+        assert!(poster.wire.is_some() && poster.local.is_some());
+        assert!(video_poster(dir.path().join("missing.mp4")).await.is_none());
     }
 }

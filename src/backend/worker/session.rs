@@ -30,7 +30,7 @@ impl Worker {
         };
         let sender = self.wa_sender.clone();
         let bot = Bot::builder()
-            .with_backend(store)
+            .with_backend(store.clone())
             .with_transport_factory(transport)
             // The window owns presence; see `worker::presence`.
             .with_presence_policy(PresencePolicy::Manual)
@@ -50,6 +50,7 @@ impl Worker {
                 self.spawn_presence(handle.client());
                 self.client = Some(handle.client());
                 self.custom_lists.client = self.client.clone();
+                self.set_list_recovery_store(store);
                 self.handle = Some(handle);
                 self.refresh_custom_lists().await;
                 self.set_status(LinkStatus::Connecting);
@@ -79,7 +80,9 @@ impl Worker {
     /// Content is hidden again and lock state must be read from the next
     /// account: used whenever a link ends, however it ends.
     pub(super) async fn on_logged_out(&mut self) {
+        self.archived_sends.clear();
         self.clear_custom_lists();
+        self.clear_newsletter_state();
         self.deferred_incoming.clear();
         self.read_elsewhere = Default::default();
         self.remote_delete = Default::default();
@@ -129,6 +132,7 @@ impl Worker {
             return;
         }
         let cleanup_result = {
+            self.wait_for_list_recovery().await;
             let _cache_guard = self.session_cache_lock.lock().await;
             clear_logged_out_data(&self.dirs, &self.archive)
         };
@@ -178,20 +182,15 @@ impl Worker {
             return;
         }
         self.identity.lid_to_pn.clear();
+        self.identity.pn_to_lid.clear();
         self.identity.contacts.clear();
+        self.identity.address_book.clear();
         self.group_info.group_info_requested.clear();
         self.group_info.group_info_queue.clear();
         self.group_info.group_info_tries.clear();
         self.group_info.group_info_retry.clear();
         self.group_info.pending_names.clear();
-        self.newsletter_names.clear();
-        self.newsletter_requested.clear();
-        self.newsletter_queue.clear();
-        self.newsletter_running = false;
-        self.newsletter_list_running = false;
-        self.newsletter_list_pending = false;
-        self.newsletter_retry.clear();
-        self.newsletter_tries.clear();
+        self.clear_newsletter_state();
         self.presence_subscribed.clear();
         self.read_sync = ReadSync::default();
         self.poll_decrypting = 0;
@@ -202,6 +201,7 @@ impl Worker {
         self.avatar_generations.clear();
         self.sticker_fetches.clear();
         self.sticker_downloads.clear();
+        self.clear_statuses();
         self.identity.me_pn = None;
         self.identity.me_lid = None;
         self.identity.me_name = None;

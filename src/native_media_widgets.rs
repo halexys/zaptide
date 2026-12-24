@@ -84,6 +84,7 @@ fn decoded_texture(result: ThumbnailResult) -> Option<gdk::Texture> {
 pub struct NativeMediaWidget {
     pub widget: gtk::Box,
     pub decode_token: DecodeToken,
+    pub sticker_sound: Option<StickerSoundButton>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -106,6 +107,19 @@ mod widget;
 mod zoom;
 mod zoom_canvas;
 
+/// Decodes a photo for a full-panel viewer away from the UI thread, scaled to
+/// fit `width` by `height`. `done` runs on the main thread only when the
+/// decode succeeded and `token` has not issued a newer one since.
+pub(crate) fn decode_viewer_photo(
+    path: std::path::PathBuf,
+    width: u32,
+    height: u32,
+    token: &DecodeToken,
+    done: impl FnOnce(gdk::Texture) + 'static,
+) {
+    photo::decode_photo(path, width, height, token, done);
+}
+
 pub(crate) fn copy_image(path: std::path::PathBuf, clipboard: &gdk::Clipboard) {
     let hold = crate::media_retention::hold([path.clone()]);
     let request = clipboard_image::ImageCopy::new(clipboard);
@@ -127,7 +141,10 @@ pub use audio::{AudioControls, RecordingMeter};
 pub(crate) use contacts::contact_preview;
 pub use photo::{build_album_widget, show_in_folder};
 pub(crate) use poll::PollChoices;
-pub(crate) use sticker::{StickerAnimation, decode_lottie_preview, decode_sticker_file};
+pub(crate) use sticker::{
+    StickerAnimation, StickerSoundButton, decode_lottie_preview, decode_sticker_file,
+};
+pub(crate) use video_stream::VideoStream;
 #[cfg(test)]
 pub use widget::build_media_widget_with_action;
 pub(crate) use widget::build_media_widget_with_poll_choices;
@@ -313,6 +330,7 @@ mod tests {
             message(Content::Sticker {
                 media: media(None, MediaState::Idle),
                 animated: true,
+                audio: None,
             }),
             message(Content::Contact {
                 display_name: "Contact name".into(),
@@ -482,7 +500,7 @@ mod tests {
 
     /// Renders an album of seven photos and a store template to PNGs under
     /// `$RENDER_DIR`. Run under a display:
-    /// `RENDER_DIR=/tmp/zaptide xvfb-run -a cargo test render_album -- --ignored --nocapture`.
+    /// `RENDER_DIR=/tmp/zaptide .github/tests/run-wayland cargo test render_album -- --ignored --nocapture`.
     #[test]
     #[ignore = "needs a display"]
     fn render_album_and_template() {
@@ -690,6 +708,7 @@ mod tests {
         let sticker = message(Content::Sticker {
             media: media(None, MediaState::Idle),
             animated: true,
+            audio: None,
         });
         assert_eq!(playback_projection(&sticker), PlaybackProjection::None);
     }
@@ -702,11 +721,13 @@ mod tests {
                 sender: "a".into(),
                 from_me: false,
                 emoji: "👍".into(),
+                count: None,
             },
             Reaction {
                 sender: "b".into(),
                 from_me: true,
                 emoji: "👍".into(),
+                count: None,
             },
         ];
         let projected = project_content(&message);

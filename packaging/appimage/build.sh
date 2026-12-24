@@ -2,8 +2,22 @@
 # Builds the ZapTide AppImage with quick-sharun. Run it as root inside an Arch
 # Linux container (Arch ships libadwaita 1.10 and has no 32-bit libs in /usr/lib):
 #   podman run --rm -v "$PWD":/src -w /src archlinux ./packaging/appimage/build.sh
-# The result is dist/zaptide-$VERSION-$ARCH.AppImage and its .zsync file.
+# Only stable builds require a .zsync file.
 set -eux
+
+case "${ZAPTIDE_RELEASE_CHANNEL:-stable}" in
+	stable|nightly) ;;
+	*) echo "Unsupported AppImage release channel" >&2; exit 1 ;;
+esac
+
+if [ "${ZAPTIDE_RELEASE_CHANNEL:-stable}" = nightly ]; then
+	for artifact in ./dist/*.AppImage ./dist/*.AppImage.zsync; do
+		if [ -e "$artifact" ] || [ -L "$artifact" ]; then
+			echo "Nightly output directory contains an existing AppImage artifact: $artifact" >&2
+			exit 1
+		fi
+	done
+fi
 
 ARCH="$(uname -m)"
 # Pinned by commit and checked by hash; bump both together.
@@ -20,7 +34,7 @@ if command -v pacman >/dev/null; then
 	pacman -Sy --noconfirm archlinux-keyring
 	pacman -Syu --noconfirm base-devel gettext git wget rustup gtk4 libadwaita \
 		gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav cmake libseccomp fontconfig \
-		glycin bubblewrap xorg-server-xvfb patchelf strace adwaita-icon-theme
+		glycin bubblewrap mutter mesa dbus patchelf strace adwaita-icon-theme
 	rustup default stable
 else
 	# Fedora 45 has libadwaita 1.10; used for aarch64, where Arch has no official image.
@@ -28,7 +42,7 @@ else
 		@development-tools gettext git wget file xz perl make rust cargo gtk4-devel libadwaita-devel \
 		gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-openh264 \
 		cmake libseccomp-devel fontconfig-devel glycin-loaders bubblewrap \
-		xorg-x11-server-Xvfb dbus-daemon patchelf strace adwaita-icon-theme \
+		mutter mesa-dri-drivers dbus-daemon patchelf strace adwaita-icon-theme \
 		libglvnd-gles libglvnd-egl libglvnd-glx mesa-dri-drivers mesa-vulkan-drivers vulkan-loader glibc-locale-source glibc-langpack-en
 	# quick-sharun no longer finds this container's libraries on its own: /usr/lib has no
 	# libc.so on Fedora, which keeps them in /usr/lib64.
@@ -48,12 +62,16 @@ chmod +x ./quick-sharun
 export OUTPATH=./dist
 export OUTNAME="zaptide-${VERSION:-dev}-$ARCH.AppImage"
 export ICON=data/icons/zaptide.svg
-export DESKTOP=data/dev.luminusos.ZapTide.desktop
-export STARTUPWMCLASS=dev.luminusos.ZapTide
+export DESKTOP=data/org.luminusos.ZapTide.desktop
+export STARTUPWMCLASS=org.luminusos.ZapTide
 export GTK_CLASS_FIX=1
 # Delta updates: AppImageUpdate reads this from the AppImage and fetches the
 # .zsync published next to it in the latest GitHub release.
-export UPINFO="gh-releases-zsync|luminusOS|zaptide|latest|zaptide-*-$ARCH.AppImage.zsync"
+if [ "${ZAPTIDE_RELEASE_CHANNEL:-stable}" = nightly ]; then
+	unset UPINFO GITHUB_REPOSITORY
+else
+	export UPINFO="gh-releases-zsync|luminusOS|zaptide|latest|zaptide-*-$ARCH.AppImage.zsync"
+fi
 
 ./quick-sharun /usr/bin/zaptide
 sh packaging/install-licenses.sh AppDir/share/licenses/zaptide
@@ -91,4 +109,15 @@ test -d AppDir/usr/share
 sh packaging/appimage/check-video-decoder.sh AppDir
 
 ./quick-sharun --make-appimage
-test -s "$OUTPATH/$OUTNAME.zsync"
+test -s "$OUTPATH/$OUTNAME"
+if [ "${ZAPTIDE_RELEASE_CHANNEL:-stable}" = nightly ]; then
+	section=$(LC_ALL=C readelf -p .upd_info "$OUTPATH/$OUTNAME")
+	printf '%s\n' "$section" | grep -Fq "String dump of section '.upd_info':"
+	if printf '%s\n' "$section" | grep -q '\['; then
+		echo "Nightly AppImage contains update information" >&2
+		exit 1
+	fi
+else
+	test -s "$OUTPATH/$OUTNAME.zsync"
+	LC_ALL=C readelf -p .upd_info "$OUTPATH/$OUTNAME" | grep -Fq "$UPINFO"
+fi

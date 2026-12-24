@@ -1,17 +1,46 @@
 use super::*;
 use crate::i18n::gettext;
 
+/// The main list's search, filters and scroll position, kept while the
+/// archived chats are shown.
+pub(super) struct MainListContext {
+    filters: crate::native_chat_list::ChatListFilters,
+    query: String,
+    custom_list: Option<String>,
+    scroll: Option<super::sidebar_coordinates::SavedScroll>,
+}
+
 /// Captures the displayed account and chat ID before a GTK activation is queued.
+/// Rows are chats, led by the archived chats row when it is shown.
 #[derive(Default)]
 pub(super) struct ChatTargets {
     account: Option<crate::account::AccountId>,
     ids: Vec<String>,
+    revision: u64,
 }
 
 impl ChatTargets {
-    fn sync(&mut self, account: crate::account::AccountId, ids: &[String]) {
+    pub(super) fn sync(&mut self, account: crate::account::AccountId, ids: &[String]) {
+        if self.account != Some(account) || self.ids != ids {
+            self.revision = self.revision.wrapping_add(1);
+        }
         self.account = Some(account);
         ids.clone_into(&mut self.ids);
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(super) fn switch_tab(&mut self, current: &mut bool, on: bool) {
+        if *current != on {
+            self.revision = self.revision.wrapping_add(1);
+            *current = on;
+        }
+    }
+
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub(super) fn get(&self, position: u32) -> Option<(crate::account::AccountId, String)> {
@@ -24,8 +53,9 @@ impl ChatTargets {
         Some(ChatTarget::new(account, chat))
     }
 
+    /// The row of a chat. The archived chats row is not a chat.
     pub(super) fn position(&self, account: crate::account::AccountId, chat: &str) -> Option<u32> {
-        if self.account != Some(account) {
+        if self.account != Some(account) || chat == ARCHIVED_ENTRY_ID {
             return None;
         }
         self.ids
@@ -39,7 +69,7 @@ fn chat_row(
     chat: &crate::model::Chat,
     avatar: Option<std::path::PathBuf>,
     open: bool,
-    list_labels: Vec<String>,
+    list_labels: Vec<ListTag>,
 ) -> ChatRow {
     let unread = (chat.unread != 0).then(|| chat.unread.to_string());
     let muted = chat.muted(crate::util::now());
@@ -54,9 +84,14 @@ fn chat_row(
         .map(|last| last.summary.clone())
         .unwrap_or_else(|| "No messages yet".into());
     ChatRow {
+        kind: ChatRowKind::Chat,
         id: chat.id.clone(),
         last_activity: chat.last_activity,
-        name: chat.name.clone(),
+        name: if chat.archive_uncertainty.is_some() {
+            gettext("{name} (archive status uncertain)").replace("{name}", &chat.name)
+        } else {
+            chat.name.clone()
+        },
         preview,
         list_labels,
         unread,
@@ -66,6 +101,24 @@ fn chat_row(
         quiet: muted || chat.archived,
         delivery,
         open,
+    }
+}
+
+fn archived_entry_row(unread: usize) -> ChatRow {
+    ChatRow {
+        kind: ChatRowKind::ArchivedEntry { unread },
+        id: ARCHIVED_ENTRY_ID.into(),
+        last_activity: 0,
+        name: gettext("Archived"),
+        preview: String::new(),
+        list_labels: Vec::new(),
+        unread: None,
+        avatar: None,
+        pinned: false,
+        muted: false,
+        quiet: true,
+        delivery: crate::model::Delivery::None,
+        open: false,
     }
 }
 
@@ -175,13 +228,29 @@ fn rebind_chat_row(
 
 impl NativeApplication {
     pub(super) fn select_chat(&mut self, position: u32) {
+        let Some(chat) = self
+            .chat_ids
+            .get(position as usize)
+            .filter(|id| id.as_str() != ARCHIVED_ENTRY_ID)
+            .cloned()
+        else {
+            return;
+        };
+        self.open_conversation(chat, Some(position));
+    }
+
+    pub(super) fn open_channel(&mut self, chat: String) {
+        if crate::model::is_channel_id(&chat) {
+            self.open_conversation(chat, None);
+        }
+    }
+
+    pub(super) fn open_conversation(&mut self, chat: String, list_position: Option<u32>) {
         // A pending sidebar restore keeps running: opening a chat does not
         // scroll the list, and cancelling would leave the rows wherever the
         // reorder's interim `scroll_to` put them.
         self.close_media_viewer();
-        let Some(chat) = self.chat_ids.get(position as usize).cloned() else {
-            return;
-        };
+        self.close_status_viewer();
         self.calls.showing_live = false;
         if self
             .split_view
@@ -194,6 +263,7 @@ impl NativeApplication {
             self.cancel_portal_requests();
             self.audio.media.stop_playback();
             self.audio.playing_audio = None;
+            self.audio.picker_preview_path = None;
             self.audio.waveform_queue.clear();
             if let Some(cancel) = self.audio.waveform_cancel.take() {
                 cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -202,6 +272,7 @@ impl NativeApplication {
             self.audio.waveform_attempted.clear();
             self.audio.audio_errors.clear();
             self.audio.audio_registry.borrow_mut().clear();
+            self.audio.sticker_sound_registry.borrow_mut().clear();
         }
         self.notifications.clear_chat(self.active_account, &chat);
         if let Some(previous) = self.open_chat.active_chat.as_deref() {
@@ -218,8 +289,15 @@ impl NativeApplication {
             }
             self.composer.cancel_context(previous);
         }
-        self.chat_projection.select(chat.clone());
-        self.chats.selection_model.set_selected(position);
+        if let Some(position) = list_position {
+            self.chat_projection.select(chat.clone());
+            self.chats.selection_model.set_selected(position);
+        } else {
+            self.chat_projection.clear_selection();
+            self.chats
+                .selection_model
+                .set_selected(gtk::INVALID_LIST_POSITION);
+        }
         self.open_chat.active_chat = Some(chat.clone());
         self.open_chat.pinned = None;
         self.mark_open_chat();
@@ -266,12 +344,18 @@ impl NativeApplication {
                 request,
             });
         }
-        self.focus_composer();
+        if self
+            .selected_chat()
+            .is_none_or(crate::model::Chat::can_send)
+        {
+            self.focus_composer();
+        }
     }
 
-    pub(super) fn reset_chat_filters(&mut self, archived: bool, channels: bool) {
+    pub(super) fn reset_chat_filters(&mut self, archived: bool) {
+        self.main_list = None;
+        self.main_list_scroll = None;
         self.chat_filters = crate::native_chat_list::ChatListFilters {
-            channels,
             archive: if archived {
                 crate::native_chat_list::ArchiveFilter::Only
             } else {
@@ -283,6 +367,61 @@ impl NativeApplication {
         self.search_resets += 1;
         self.chat_projection.set_filters(self.chat_filters);
         self.set_custom_list_filter(None);
+    }
+
+    /// Replaces the main list with the archived chats, keeping the open
+    /// chat and remembering where the main list was.
+    pub(super) fn show_archived_chats(&mut self) {
+        if self.status_ui.tab {
+            self.show_status_tab(false);
+        }
+        if self.calls.tab {
+            self.show_calls_tab(false);
+        }
+        if self.showing_archived() {
+            return;
+        }
+        let context = MainListContext {
+            filters: self.chat_filters,
+            query: self
+                .sidebar
+                .model()
+                .current_search_text()
+                .unwrap_or_else(|| self.chat_projection.query().to_owned()),
+            custom_list: self.selected_custom_list.clone(),
+            scroll: self
+                .chat_scroll_bridge()
+                .and_then(|bridge| bridge.saved_scroll()),
+        };
+        self.reset_chat_filters(true);
+        self.main_list = Some(context);
+        self.sync_chat_projection();
+    }
+
+    /// Brings the main list back as it was left. A list that no longer
+    /// exists, or a position with nothing left to anchor on, falls back to
+    /// the plain list from the top.
+    pub(super) fn hide_archived_chats(&mut self) {
+        if !self.showing_archived() {
+            return;
+        }
+        let context = self.main_list.take();
+        self.reset_chat_filters(false);
+        if let Some(context) = context {
+            self.chat_filters = context.filters;
+            self.chat_projection.set_query(context.query);
+            self.chat_projection.set_filters(self.chat_filters);
+            self.set_custom_list_filter(context.custom_list);
+            self.main_list_scroll = context.scroll;
+        }
+        self.sync_chat_projection();
+    }
+
+    fn chat_scroll_bridge(&self) -> Option<super::sidebar_coordinates::SidebarCoordinates> {
+        self.chats
+            .view
+            .parent()
+            .and_downcast::<super::sidebar_coordinates::SidebarCoordinates>()
     }
 
     pub(super) fn set_custom_list_filter(&mut self, id: Option<String>) {
@@ -334,9 +473,11 @@ impl NativeApplication {
         let state = self.selected_chat().map(|chat| {
             (
                 chat.is_group(),
+                chat.is_channel(),
                 chat.pinned,
                 chat.muted(crate::util::now()),
                 chat.archived,
+                self.showing_archived(),
             )
         });
         if state == self.chat_menu_state {
@@ -344,11 +485,13 @@ impl NativeApplication {
         }
         self.chat_menu_state = state;
         self.chat_menu.remove_all();
-        let Some((group, pinned, muted, archived)) = state else {
+        let Some((group, channel, pinned, muted, archived, in_archive)) = state else {
             return;
         };
         let section = gtk::gio::Menu::new();
-        let info = if group {
+        let info = if channel {
+            gettext("_Channel Info")
+        } else if group {
             gettext("_Group Info")
         } else {
             gettext("_Contact Info")
@@ -368,6 +511,14 @@ impl NativeApplication {
             gettext("_Mute Notifications")
         };
         section.append(Some(&mute), Some("win.chat-mute"));
+        if channel {
+            // Channels live in the Updates tab: no archive, clearing or deleting.
+            self.chat_menu.append_section(None, &section);
+            let section = gtk::gio::Menu::new();
+            section.append(Some(&gettext("_Close Chat")), Some("win.chat-close"));
+            self.chat_menu.append_section(None, &section);
+            return;
+        }
         let archive = if archived {
             gettext("Un_archive Chat")
         } else {
@@ -388,6 +539,14 @@ impl NativeApplication {
         section.append(Some(&gettext("Clear Chat")), Some("win.chat-clear"));
         section.append(Some(&gettext("Delete Chat")), Some("win.chat-delete"));
         self.chat_menu.append_section(None, &section);
+        if !in_archive {
+            let section = gtk::gio::Menu::new();
+            section.append(
+                Some(&gettext("Archived Chats")),
+                Some("win.show-archived-chats"),
+            );
+            self.chat_menu.append_section(None, &section);
+        }
     }
 
     pub(super) fn targeted_chat(
@@ -402,274 +561,20 @@ impl NativeApplication {
             .find(|chat| chat.id == target.chat)
     }
 
-    pub(super) fn close_chat_row_menu(&self) {
-        if let Some(popover) = self.chat_row_menu.upgrade() {
-            self.chat_row_menu.set(None);
-            popover.popdown();
-        }
-    }
-
-    /// Opens the menu for a pointed or focused row without opening the chat.
-    pub(super) fn show_chat_row_menu(
-        &self,
-        target: &ChatTarget,
-        x: f64,
-        y: f64,
-        sender: &ComponentSender<Self>,
-    ) {
-        let Some(known) = self.targeted_chat(target) else {
-            return;
-        };
-        if self
-            .chat_targets
-            .borrow()
-            .position(target.account, &target.chat)
-            .is_none()
-        {
-            return;
-        }
-        self.close_chat_row_menu();
-        let open = self.open_chat.active_chat.as_deref() == Some(target.chat.as_str());
-        let entry = |label: String, name: &str, desired: bool| {
-            let item = gtk::gio::MenuItem::new(Some(&label), None);
-            item.set_action_and_target_value(
-                Some(name),
-                Some(&super::actions::chat_row_action_target(target, desired)),
-            );
-            item
-        };
-        let menu = gtk::gio::Menu::new();
-        let section = gtk::gio::Menu::new();
-        let info = if known.is_group() {
-            gettext("_Group Info")
-        } else {
-            gettext("_Contact Info")
-        };
-        section.append_item(&entry(info, "chatrow.info", false));
-        menu.append_section(None, &section);
-        let section = gtk::gio::Menu::new();
-        let pin = if known.pinned {
-            gettext("Un_pin Chat")
-        } else {
-            gettext("_Pin Chat")
-        };
-        section.append_item(&entry(pin, "chatrow.pin", !known.pinned));
-        let muted = known.muted(crate::util::now());
-        let mute = if muted {
-            gettext("_Unmute Notifications")
-        } else {
-            gettext("_Mute Notifications")
-        };
-        section.append_item(&entry(mute, "chatrow.mute", !muted));
-        let archive = if known.archived {
-            gettext("Un_archive Chat")
-        } else {
-            gettext("_Archive Chat")
-        };
-        section.append_item(&entry(archive, "chatrow.archive", !known.archived));
-        menu.append_section(None, &section);
-        let choices = self
-            .custom_lists
-            .as_deref()
-            .filter(|_| super::lists::can_join_list(&target.chat))
-            .map(|lists| super::lists::list_choices(lists, &target.chat))
-            .unwrap_or_default();
-        // A checked entry unchecks itself. GTK ties a check mark to one
-        // action's state, so each member gets its own action, scoped to this
-        // popover and to the chat it was opened for.
-        let member_actions = gtk::gio::SimpleActionGroup::new();
-        if !choices.is_empty() {
-            let lists = gtk::gio::Menu::new();
-            for (index, choice) in choices.into_iter().enumerate() {
-                let label = choice.label.replace('_', "__");
-                let item = gtk::gio::MenuItem::new(Some(&label), None);
-                match choice.state {
-                    super::lists::ListChoiceState::Available => {
-                        item.set_action_and_target_value(
-                            Some("chatrow.addtolist"),
-                            Some(
-                                &(
-                                    target.account.0,
-                                    target.chat.as_str(),
-                                    choice.id.as_str(),
-                                    choice.label.as_str(),
-                                )
-                                    .to_variant(),
-                            ),
-                        );
-                    }
-                    super::lists::ListChoiceState::Member => {
-                        let name = format!("m{index}");
-                        let action =
-                            gtk::gio::SimpleAction::new_stateful(&name, None, &true.to_variant());
-                        let sender = sender.clone();
-                        let target = target.clone();
-                        let (list, list_name) = (choice.id.clone(), choice.label.clone());
-                        action.connect_activate(move |_, _| {
-                            sender.input(Input::RemoveChatFromList {
-                                target: target.clone(),
-                                list: list.clone(),
-                                list_name: list_name.clone(),
-                            });
-                        });
-                        member_actions.add_action(&action);
-                        item.set_action_and_target_value(Some(&format!("listmember.{name}")), None);
-                        item.set_attribute_value("role", Some(&"check".to_variant()));
-                    }
-                    super::lists::ListChoiceState::Removing => {
-                        item.set_label(Some(
-                            &gettext("{list} (removing…)").replace("{list}", &label),
-                        ));
-                        item.set_action_and_target_value(Some("chatrow.inlist"), None);
-                        item.set_attribute_value("role", Some(&"check".to_variant()));
-                    }
-                    super::lists::ListChoiceState::Deleting { member } => {
-                        item.set_label(Some(
-                            &gettext("{list} (deleting…)").replace("{list}", &label),
-                        ));
-                        item.set_action_and_target_value(
-                            Some(if member {
-                                "chatrow.inlist"
-                            } else {
-                                "chatrow.listpending"
-                            }),
-                            None,
-                        );
-                        if member {
-                            item.set_attribute_value("role", Some(&"check".to_variant()));
-                        }
-                    }
-                    super::lists::ListChoiceState::Pending => {
-                        item.set_label(Some(
-                            &gettext("{list} (adding…)").replace("{list}", &label),
-                        ));
-                        item.set_action_and_target_value(Some("chatrow.listpending"), None);
-                        item.set_attribute_value("role", Some(&"check".to_variant()));
-                    }
-                }
-                lists.append_item(&item);
-            }
-            let section = gtk::gio::Menu::new();
-            section.append_submenu(Some(&gettext("Add to _List")), &lists);
-            menu.append_section(None, &section);
-        }
-        // These two work on what is on screen, so they only apply to the
-        // chat that is open.
-        if open {
-            let section = gtk::gio::Menu::new();
-            section.append_item(&entry(gettext("_Close Chat"), "chatrow.close", false));
-            menu.append_section(None, &section);
-            let section = gtk::gio::Menu::new();
-            section.append_item(&entry(
-                gettext("Copy _Transcript"),
-                "chatrow.transcript",
-                false,
-            ));
-            menu.append_section(None, &section);
-        }
-        let section = gtk::gio::Menu::new();
-        section.append_item(&entry(gettext("Clear Chat"), "chatrow.clear", false));
-        section.append_item(&entry(gettext("Delete Chat"), "chatrow.delete", false));
-        menu.append_section(None, &section);
-        let popover = gtk::PopoverMenu::from_model(Some(&menu));
-        popover.insert_action_group("listmember", Some(&member_actions));
-        popover.set_parent(&self.chats.view);
-        popover.set_has_arrow(false);
-        popover.set_halign(gtk::Align::Start);
-        popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-        popover.connect_closed(|popover| {
-            let popover = popover.downgrade();
-            gtk::glib::idle_add_local_once(move || {
-                if let Some(popover) = popover.upgrade()
-                    && popover.parent().is_some()
-                {
-                    popover.unparent();
-                }
-            });
-        });
-        self.chat_row_menu.set(Some(&popover));
-        popover.popup();
-    }
-
-    /// An entry of the chat list's context menu, for the chat it was opened on.
-    pub(super) fn chat_row_action(
-        &mut self,
-        target: ChatTarget,
-        action: ChatRowAction,
-        sender: ComponentSender<Self>,
-    ) {
-        if self.targeted_chat(&target).is_none() {
-            return;
-        }
-        let open = self.open_chat.active_chat.as_deref() == Some(target.chat.as_str());
-        match action {
-            ChatRowAction::Info => self.show_chat_info_of(target, sender),
-            ChatRowAction::Pin(pinned) => {
-                if let Some(backend) = &self.backend {
-                    backend.send(crate::backend::Command::SetPinned(target.chat, pinned));
-                }
-            }
-            ChatRowAction::Mute(muted) => {
-                if let Some(backend) = &self.backend {
-                    backend.send(crate::backend::Command::SetMuted(
-                        target.chat,
-                        muted.then_some(0),
-                    ));
-                }
-            }
-            ChatRowAction::Archive(archived) => self.archive_chat(target, archived, &sender),
-            ChatRowAction::Close if open => self.close_chat(),
-            ChatRowAction::CopyTranscript if open => self.copy_transcript(),
-            ChatRowAction::Clear => self.confirm_chat_deletion(target, false, sender),
-            ChatRowAction::Delete => self.confirm_chat_deletion(target, true, sender),
-            ChatRowAction::Close | ChatRowAction::CopyTranscript => {}
-        }
-    }
-
-    /// The result is shown only once the committed lists confirm it.
-    pub(super) fn remove_chat_from_list(
-        &self,
-        target: ChatTarget,
-        list: String,
-        list_name: String,
-    ) {
-        if self.targeted_chat(&target).is_none() || self.list_deletion_pending(&list) {
-            return;
-        }
-        if let Some(backend) = &self.backend {
-            backend.send(crate::backend::Command::RemoveChatFromList {
-                chat: target.chat,
-                list,
-                list_name,
-            });
-        }
-    }
-
-    /// The result is shown only once the committed lists confirm it.
-    pub(super) fn add_chat_to_list(&self, target: ChatTarget, list: String, list_name: String) {
-        if self.targeted_chat(&target).is_none() || self.list_deletion_pending(&list) {
-            return;
-        }
-        if let Some(backend) = &self.backend {
-            backend.send(crate::backend::Command::AddChatToList {
-                chat: target.chat,
-                list,
-                list_name,
-            });
-        }
-    }
-
-    fn list_deletion_pending(&self, id: &str) -> bool {
-        self.custom_lists
-            .iter()
-            .flatten()
-            .any(|list| list.id == id && list.pending_delete)
+    pub(super) fn visible_targeted_chat(&self, target: &ChatTarget) -> bool {
+        self.targeted_chat(target).is_some()
+            && self
+                .chat_targets
+                .borrow()
+                .position(target.account, &target.chat)
+                .is_some()
     }
 
     pub(super) fn archive_chat(
         &self,
         target: ChatTarget,
         archived: bool,
+        row_action: bool,
         sender: &ComponentSender<Self>,
     ) {
         let Some(chat) = self.targeted_chat(&target) else {
@@ -678,7 +583,11 @@ impl NativeApplication {
         if archived {
             let sender = sender.clone();
             show_archive_confirmation(&self.window, chat, move || {
-                sender.input(Input::SetChatArchived(target.clone(), true));
+                sender.input(if row_action {
+                    Input::SetRowChatArchived(target.clone(), true)
+                } else {
+                    Input::SetChatArchived(target.clone(), true)
+                });
             });
         } else {
             self.set_chat_archived(target, false);
@@ -693,102 +602,81 @@ impl NativeApplication {
         }
     }
 
-    pub(super) fn request_full_avatar(&mut self, id: String, preview: dialogs::AvatarPreview) {
-        if !self.owns_avatar_preview(&preview) {
-            return;
-        }
-        self.avatar_preview_request = self.avatar_preview_request.wrapping_add(1);
-        let request = self.avatar_preview_request;
-        if !self
-            .backend
-            .as_ref()
-            .is_some_and(|backend| backend.send_avatar_preview(id, request))
-        {
-            preview.finish(None);
-        }
-        self.full_avatar = Some(preview);
-    }
-
-    pub(super) fn full_avatar_loaded(&self, request: u64, path: Option<std::path::PathBuf>) {
-        if request == self.avatar_preview_request
-            && let Some(preview) = &self.full_avatar
-            && self.owns_avatar_preview(preview)
-        {
-            preview.finish(path);
-        }
-    }
-
-    fn owns_avatar_preview(&self, preview: &dialogs::AvatarPreview) -> bool {
-        self.info_dialog
-            .upgrade()
-            .filter(|dialog| self.window.visible_dialog().as_ref() == Some(dialog))
-            .is_some_and(|dialog| preview.belongs_to(&dialog))
-    }
-
-    pub(super) fn close_chat_info(&mut self) {
-        if let Some(preview) = self.full_avatar.take() {
-            preview.cancel();
-        }
-        if let Some(dialog) = self.info_dialog.upgrade() {
-            dialog.force_close();
-        }
-        self.info_dialog.set(None);
-        self.info_about = None;
-    }
-
     /// Archived chats with unread messages, as counted on the phone.
     pub(super) fn archived_unread_count(&self) -> usize {
         self.chat_snapshots
             .iter()
-            .filter(|chat| {
-                chat.archived
-                    && !chat.locked
-                    && chat.unread > 0
-                    && !crate::model::ChatKind::is_channel_id(&chat.id)
-            })
+            .filter(|chat| !chat.is_channel() && chat.archived && !chat.locked && chat.unread > 0)
             .count()
     }
 
-    /// Unread channels, archived or not; they only show in the channels tab.
-    pub(super) fn channels_unread_count(&self) -> usize {
+    /// Followed unmuted channels with unread posts, counted in the Updates badge.
+    pub(super) fn channel_unread_count(&self) -> usize {
+        let now = crate::util::now();
         self.chat_snapshots
             .iter()
             .filter(|chat| {
-                crate::model::ChatKind::is_channel_id(&chat.id) && !chat.locked && chat.unread > 0
-            })
-            .count()
-    }
-
-    /// Unread chats in the main section, shown on its tab while another is open.
-    pub(super) fn chats_unread_count(&self) -> usize {
-        self.chat_snapshots
-            .iter()
-            .filter(|chat| {
-                !crate::model::ChatKind::is_channel_id(&chat.id)
-                    && !chat.archived
+                chat.is_channel()
+                    && chat.is_following_channel()
                     && !chat.locked
+                    && !chat.muted(now)
                     && chat.unread > 0
             })
             .count()
     }
 
     pub(super) fn showing_archived(&self) -> bool {
-        !self.chat_filters.channels
-            && self.chat_filters.archive == crate::native_chat_list::ArchiveFilter::Only
+        self.chat_filters.archive == crate::native_chat_list::ArchiveFilter::Only
     }
 
-    pub(super) fn showing_channels(&self) -> bool {
-        self.chat_filters.channels
+    /// Whether the main list opens with the archived chats row: not in a
+    /// search, a filter or a custom list, and only while there is something
+    /// archived to open.
+    fn archived_entry_shown(&self) -> bool {
+        !self.showing_archived()
+            && !self.chat_list_narrowed()
+            && self
+                .chat_snapshots
+                .iter()
+                .any(|chat| chat.archived && !chat.locked && !chat.is_channel())
     }
 
+    /// An open chat stays open when the list moves to or from the archive;
+    /// only locking hides it.
     fn leaves_section(&self, chat: &crate::model::Chat) -> bool {
-        if chat.locked {
-            return true;
+        chat.locked
+    }
+
+    /// Moves the list along with the open chat when it is archived or
+    /// unarchived from the section being shown, so the chat stays selected
+    /// where it now belongs. The calls tab keeps the sidebar to itself.
+    fn follow_open_chat(&mut self, was_archived: Option<bool>) {
+        let Some(was_archived) = was_archived else {
+            return;
+        };
+        let Some(now_archived) = self
+            .selected_chat()
+            .filter(|chat| !chat.locked && !chat.is_channel())
+            .map(|chat| chat.archived)
+        else {
+            return;
+        };
+        if was_archived == now_archived
+            || self.calls.tab
+            || self.status_ui.tab
+            || was_archived != self.showing_archived()
+        {
+            return;
         }
-        if crate::model::ChatKind::is_channel_id(&chat.id) != self.showing_channels() {
-            return true;
+        if now_archived {
+            self.show_archived_chats();
+        } else {
+            self.hide_archived_chats();
         }
-        !self.showing_channels() && chat.archived != self.showing_archived()
+    }
+
+    fn open_chat_archived(&self) -> Option<bool> {
+        self.selected_chat().map(|chat| chat.archived)
     }
 
     /// Whether a search or filter pill, rather than an empty section, hides chats.
@@ -803,14 +691,15 @@ impl NativeApplication {
             || filters.muted == crate::native_chat_list::MutedFilter::Only
     }
 
-    pub(super) fn chat_list_empty_title(&self) -> String {
-        if self.showing_channels() {
-            return if self.chat_list_narrowed() {
-                gettext("No Results")
-            } else {
-                gettext("No Channels")
-            };
+    pub(super) fn chat_list_empty_icon(&self) -> &'static str {
+        if self.showing_archived() && !self.chat_list_narrowed() {
+            "package-x-generic-symbolic"
+        } else {
+            "system-search-symbolic"
         }
+    }
+
+    pub(super) fn chat_list_empty_title(&self) -> String {
         match (!self.chat_list_narrowed(), self.showing_archived()) {
             (false, _) => gettext("No Results"),
             (true, true) => gettext("No Archived Chats"),
@@ -819,13 +708,6 @@ impl NativeApplication {
     }
 
     pub(super) fn chat_list_empty_description(&self) -> String {
-        if self.showing_channels() {
-            return if self.chat_list_narrowed() {
-                gettext("No channels match this search or filter.")
-            } else {
-                gettext("Channels you follow on your phone appear here.")
-            };
-        }
         match (!self.chat_list_narrowed(), self.showing_archived()) {
             (false, _) => gettext("No chats match this search or filter."),
             (true, true) => gettext("Archived conversations appear here."),
@@ -849,7 +731,7 @@ impl NativeApplication {
                 ChatChange::Snapshot(chats) => self.reset_chats(chats),
                 ChatChange::Update(chat) => {
                     self.request_avatar(&chat.id);
-                    self.update_chat(chat)
+                    self.update_chat(*chat)
                 }
                 ChatChange::Remove(id) => self.remove_chat(&id),
             }
@@ -859,6 +741,7 @@ impl NativeApplication {
     fn remove_chat(&mut self, id: &str) {
         if let Some(index) = self.chat_snapshots.iter().position(|known| known.id == id) {
             self.chat_snapshots.remove(index);
+            self.chat_targets.borrow_mut().invalidate();
             self.chats_dirty = true;
         }
         if self.open_chat.active_chat.as_deref() == Some(id) {
@@ -871,9 +754,19 @@ impl NativeApplication {
     }
 
     pub(super) fn reset_shared_chats(&mut self, chats: Vec<std::rc::Rc<crate::model::Chat>>) {
+        let incoming: std::collections::HashSet<_> =
+            chats.iter().map(|chat| chat.id.as_str()).collect();
+        if self
+            .chat_ids
+            .iter()
+            .any(|id| id != ARCHIVED_ENTRY_ID && !incoming.contains(id.as_str()))
+        {
+            self.chat_targets.borrow_mut().invalidate();
+        }
         for chat in &chats {
             self.request_avatar(&chat.id);
         }
+        let was_archived = self.open_chat_archived();
         self.chat_snapshots = chats;
         self.chats_dirty = true;
         if self.open_chat.active_chat.as_deref().is_some_and(|id| {
@@ -884,9 +777,11 @@ impl NativeApplication {
         }) {
             self.clear_active_chat();
         }
+        self.follow_open_chat(was_archived);
     }
 
     fn update_chat(&mut self, chat: crate::model::Chat) {
+        let was_archived = self.open_chat_archived();
         if let Some(index) = self
             .chat_snapshots
             .iter()
@@ -902,6 +797,7 @@ impl NativeApplication {
         }
         self.chat_snapshots.insert(index, std::rc::Rc::new(chat));
         self.chats_dirty = true;
+        self.follow_open_chat(was_archived);
     }
 
     /// Rebuilds the chat list widget from the snapshots, once per burst of
@@ -953,7 +849,7 @@ impl NativeApplication {
 
     /// Moves the open-chat mark without rebuilding the list: rows between
     /// the old and new open chat would be recreated, losing scroll and focus.
-    pub(super) fn mark_open_chat(&self) {
+    pub(super) fn mark_open_chat(&mut self) {
         let open = self.open_chat.active_chat.as_deref();
         for (position, id) in self.chat_ids.iter().enumerate() {
             if let Some(item) = self.chats.get(position as u32) {
@@ -974,38 +870,68 @@ impl NativeApplication {
             }
             row = current.next_sibling();
         }
+        self.status_ui.set_open_channel(open);
+    }
+
+    pub(super) fn sync_updates_channels(&mut self) {
+        let mut channels: Vec<_> = self
+            .chat_snapshots
+            .iter()
+            .filter(|chat| chat.is_channel() && chat.is_following_channel() && !chat.locked)
+            .cloned()
+            .collect();
+        channels.sort_by_key(|chat| std::cmp::Reverse((chat.pinned, chat.pinned_at)));
+        let changed = self
+            .status_ui
+            .set_channels(channels, self.open_chat.active_chat.as_deref());
+        if changed && self.status_ui.tab && self.status_viewer.is_none() {
+            self.status_ui.rebuild(&self.avatars);
+        }
     }
 
     pub(super) fn sync_chat_projection(&mut self) {
         // New activity inserts rows above the visible ones, and the list keeps
         // its anchor on the old first row; stay pinned to the newest chat.
-        let at_top = self
-            .chats
-            .view
-            .parent()
-            .and_downcast::<super::sidebar_coordinates::SidebarCoordinates>()
-            .is_none_or(|bridge| bridge.at_top());
+        let bridge = self.chat_scroll_bridge();
+        let at_top = match (self.main_list_scroll.take(), &bridge) {
+            (Some(saved), Some(bridge)) => {
+                bridge.adopt_scroll(saved);
+                false
+            }
+            _ => bridge.as_ref().is_none_or(|bridge| bridge.at_top()),
+        };
         if std::mem::take(&mut self.chats_dirty) {
             self.chat_projection
                 .replace_shared_snapshot(self.chat_snapshots.iter().cloned());
             self.chat_projection.set_filters(self.chat_filters);
         }
-        let selected = self.chat_projection.selected_id().map(str::to_owned);
-        let mut list_labels: Vec<_> = self
+        let selected = self
+            .chats
+            .get_visible(self.chats.selection_model.selected())
+            .filter(|row| row.borrow().id == ARCHIVED_ENTRY_ID)
+            .map(|_| ARCHIVED_ENTRY_ID.to_owned())
+            .or_else(|| self.chat_projection.selected_id().map(str::to_owned));
+        let list_labels: Vec<_> = self
             .custom_lists
             .iter()
             .flatten()
             .filter(|list| self.selected_custom_list.as_ref() != Some(&list.id))
             .map(|list| {
                 (
-                    sidebar::list_display_name(list.name.as_deref()),
+                    ListTag {
+                        name: sidebar::list_display_name(list.name.as_deref()),
+                        slot: crate::model::list_color::list_color_slot(list.color),
+                    },
                     &list.members,
                 )
             })
             .collect();
-        list_labels.sort_by(|(left, _), (right, _)| left.cmp(right));
         self.chat_ids.clear();
         let mut rows = Vec::new();
+        if self.archived_entry_shown() {
+            self.chat_ids.push(ARCHIVED_ENTRY_ID.into());
+            rows.push(archived_entry_row(self.archived_unread_count()));
+        }
         for chat in self.chat_projection.visible() {
             self.chat_ids.push(chat.id.clone());
             let open = self.open_chat.active_chat.as_deref() == Some(chat.id.as_str());
@@ -1024,13 +950,476 @@ impl NativeApplication {
         self.chat_targets
             .borrow_mut()
             .sync(self.active_account, &self.chat_ids);
+        let invalid_menu = self
+            .chat_row_menu_target
+            .borrow()
+            .as_ref()
+            .is_some_and(|target| !self.visible_targeted_chat(target));
+        if invalid_menu {
+            self.close_chat_row_menu();
+        }
         update_chat_rows(&mut self.chats, rows, selected.as_deref(), at_top);
+        self.sync_updates_channels();
     }
 }
 
 #[cfg(test)]
 mod account_selection_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an isolated graphical process"]
+    fn filtered_chat_rejects_stale_menu_archive_confirmation() {
+        use relm4::ComponentController;
+
+        fn settle() {
+            let context = gtk::glib::MainContext::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+            while std::time::Instant::now() < deadline {
+                context.iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
+        let data = tempfile::tempdir().unwrap();
+        let _relm: RelmApp<Input> = RelmApp::new("dev.luminusos.ZapTide.FilteredArchiveFixture");
+        relm4::main_application()
+            .register(None::<&gtk::gio::Cancellable>)
+            .unwrap();
+        let (mut backend, events) = Backend::detached();
+        let mut commands = backend.capture_commands();
+        TEST_BACKEND.with_borrow_mut(|slot| assert!(slot.replace(backend).is_none()));
+        let app = NativeApplication::builder().launch(Init {
+            dirs: AppDirs::under(data.path()),
+        });
+        app.widget().present();
+        let chat = "15550000002@s.whatsapp.net";
+        events
+            .send(Event::Chats(vec![crate::model::Chat::new(
+                chat.into(),
+                "Target".into(),
+            )]))
+            .unwrap();
+        crate::backend::Wake::wake(&app.model().notifier);
+        settle();
+        let target = ChatTarget::new(app.model().active_account, chat);
+        app.emit(Input::ChatRowAction(
+            target.clone(),
+            ChatRowAction::Archive(true),
+        ));
+        settle();
+        let dialog = app
+            .widget()
+            .visible_dialog()
+            .expect("archive confirmation opened")
+            .downcast::<adw::AlertDialog>()
+            .unwrap();
+        app.emit(Input::SearchChats("no matching fixture".into()));
+        settle();
+        dialog.emit_by_name::<()>("response", &[&"archive"]);
+        settle();
+        while let Ok(command) = commands.try_recv() {
+            assert!(
+                !matches!(command, crate::backend::Command::SetArchived(_, _)),
+                "a stale menu confirmation must not archive a filtered chat"
+            );
+        }
+        dialog.close();
+        settle();
+        for action in [ChatRowAction::Clear, ChatRowAction::Delete] {
+            app.emit(Input::SearchChats(String::new()));
+            settle();
+            app.emit(Input::ChatRowAction(target.clone(), action));
+            settle();
+            let dialog = app
+                .widget()
+                .visible_dialog()
+                .expect("deletion confirmation opened")
+                .downcast::<adw::AlertDialog>()
+                .unwrap();
+            app.emit(Input::SearchChats("no matching fixture".into()));
+            settle();
+            dialog.emit_by_name::<()>("response", &[&"confirm"]);
+            settle();
+            while let Ok(command) = commands.try_recv() {
+                assert!(
+                    !matches!(
+                        command,
+                        crate::backend::Command::ClearChat(_)
+                            | crate::backend::Command::DeleteChat(_)
+                    ),
+                    "a stale menu confirmation must not clear or delete a filtered chat"
+                );
+            }
+            dialog.close();
+            settle();
+        }
+        app.widget().destroy();
+    }
+
+    #[test]
+    #[ignore = "requires an isolated graphical process"]
+    fn filtered_chat_closes_menu_and_rejects_stale_non_list_action() {
+        use relm4::ComponentController;
+
+        fn settle() {
+            let context = gtk::glib::MainContext::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+            while std::time::Instant::now() < deadline {
+                context.iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
+        let data = tempfile::tempdir().unwrap();
+        let _relm: RelmApp<Input> = RelmApp::new("dev.luminusos.ZapTide.FilteredMenuFixture");
+        relm4::main_application()
+            .register(None::<&gtk::gio::Cancellable>)
+            .unwrap();
+        let (mut backend, events) = Backend::detached();
+        let mut commands = backend.capture_commands();
+        TEST_BACKEND.with_borrow_mut(|slot| assert!(slot.replace(backend).is_none()));
+        let app = NativeApplication::builder().launch(Init {
+            dirs: AppDirs::under(data.path()),
+        });
+        app.widget().present();
+        let chat = "15550000002@s.whatsapp.net";
+        events
+            .send(Event::Chats(vec![crate::model::Chat::new(
+                chat.into(),
+                "Target".into(),
+            )]))
+            .unwrap();
+        crate::backend::Wake::wake(&app.model().notifier);
+        settle();
+        let target = ChatTarget::new(app.model().active_account, chat);
+        app.emit(Input::ChatRowMenu {
+            target: target.clone(),
+            x: 40.0,
+            y: 40.0,
+        });
+        settle();
+        let menu = app.model().chat_row_menu.upgrade().expect("menu opened");
+        assert!(menu.is_visible());
+        app.emit(Input::SearchChats("no matching fixture".into()));
+        settle();
+        assert!(
+            app.model()
+                .chat_targets
+                .borrow()
+                .position(target.account, chat)
+                .is_none()
+        );
+        let menu_visible_after_filter = menu.is_visible();
+        let retained_target_after_filter = app.model().chat_row_menu_target.borrow().is_some();
+        app.emit(Input::ChatRowAction(target, ChatRowAction::Pin(true)));
+        settle();
+        let mut stale_pin = false;
+        while let Ok(command) = commands.try_recv() {
+            stale_pin |= matches!(command, crate::backend::Command::SetPinned(_, _));
+        }
+        assert!(
+            !stale_pin && !menu_visible_after_filter && !retained_target_after_filter,
+            "filtered target: stale_pin={stale_pin}, menu_visible={menu_visible_after_filter}, target_retained={retained_target_after_filter}"
+        );
+        app.widget().destroy();
+    }
+
+    #[test]
+    #[ignore = "requires an isolated graphical process"]
+    fn unrelated_chat_update_keeps_menu_open_until_target_is_removed() {
+        use relm4::ComponentController;
+        fn settle() {
+            let context = gtk::glib::MainContext::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+            while std::time::Instant::now() < deadline {
+                context.iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        let data = tempfile::tempdir().unwrap();
+        let _relm: RelmApp<Input> = RelmApp::new("dev.luminusos.ZapTide.MenuUpdateFixture");
+        relm4::main_application()
+            .register(None::<&gtk::gio::Cancellable>)
+            .unwrap();
+        let (backend, events) = Backend::detached();
+        TEST_BACKEND.with_borrow_mut(|slot| assert!(slot.replace(backend).is_none()));
+        let app = NativeApplication::builder().launch(Init {
+            dirs: AppDirs::under(data.path()),
+        });
+        app.widget().present();
+        let target = "15550000002@s.whatsapp.net";
+        let other = "15550000003@s.whatsapp.net";
+        events
+            .send(Event::Chats(vec![
+                crate::model::Chat::new(target.into(), "Target".into()),
+                crate::model::Chat::new(other.into(), "Other".into()),
+            ]))
+            .unwrap();
+        crate::backend::Wake::wake(&app.model().notifier);
+        settle();
+        app.emit(Input::ChatRowMenu {
+            target: ChatTarget::new(app.model().active_account, target),
+            x: 40.0,
+            y: 40.0,
+        });
+        settle();
+        let menu = app.model().chat_row_menu.upgrade().expect("menu opened");
+        events
+            .send(Event::ChatUpdated(Box::new(crate::model::Chat::new(
+                other.into(),
+                "Updated".into(),
+            ))))
+            .unwrap();
+        crate::backend::Wake::wake(&app.model().notifier);
+        settle();
+        assert!(
+            menu.is_visible(),
+            "updating another chat must not close the target menu"
+        );
+        events.send(Event::ChatDeleted(target.into())).unwrap();
+        crate::backend::Wake::wake(&app.model().notifier);
+        settle();
+        assert!(
+            !menu.is_visible(),
+            "removing the target must close its menu"
+        );
+        app.widget().destroy();
+    }
+
+    #[test]
+    #[ignore = "requires an isolated graphical process"]
+    fn filtered_out_chat_rejects_stale_list_actions() {
+        use crate::model::CustomChatList;
+        use relm4::ComponentController;
+        use std::sync::Arc;
+        fn settle() {
+            let context = gtk::glib::MainContext::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+            while std::time::Instant::now() < deadline {
+                context.iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        let data = tempfile::tempdir().unwrap();
+        let _relm: RelmApp<Input> = RelmApp::new("dev.luminusos.ZapTide.FilteredListFixture");
+        relm4::main_application()
+            .register(None::<&gtk::gio::Cancellable>)
+            .unwrap();
+        let (mut backend, events) = Backend::detached();
+        let mut commands = backend.capture_commands();
+        TEST_BACKEND.with_borrow_mut(|slot| assert!(slot.replace(backend).is_none()));
+        let app = NativeApplication::builder().launch(Init {
+            dirs: AppDirs::under(data.path()),
+        });
+        app.widget().present();
+        let chat = "15550000002@s.whatsapp.net";
+        let list = |id: &str, name: &str, member: bool| CustomChatList {
+            id: id.into(),
+            name: Some(name.into()),
+            editable: true,
+            members: Arc::new(if member {
+                [chat.to_owned()].into_iter().collect()
+            } else {
+                Default::default()
+            }),
+            ..Default::default()
+        };
+        events.send(Event::Link(LinkStatus::Connected)).unwrap();
+        events
+            .send(Event::Chats(vec![crate::model::Chat::new(
+                chat.into(),
+                "Target".into(),
+            )]))
+            .unwrap();
+        events
+            .send(Event::CustomLists(Some(vec![
+                list("free", "Free", false),
+                list("member", "Member", true),
+            ])))
+            .unwrap();
+        crate::backend::Wake::wake(&app.model().notifier);
+        settle();
+        let target = ChatTarget::new(app.model().active_account, chat);
+        app.emit(Input::NewListForChat(target.clone()));
+        settle();
+        let dialog = app.widget().visible_dialog().expect("create dialog opened");
+        app.emit(Input::SearchChats("no matching fixture".into()));
+        settle();
+        assert!(
+            app.model()
+                .chat_targets
+                .borrow()
+                .position(target.account, chat)
+                .is_none()
+        );
+        app.emit(Input::ListNameAction(
+            dialog.downgrade().into(),
+            super::super::list_name_dialog::ListNameAction::Submit {
+                name: "Filtered list".into(),
+                color: None,
+            },
+        ));
+        settle();
+        while let Ok(command) = commands.try_recv() {
+            assert!(
+                !matches!(command, crate::backend::Command::CreateList { .. }),
+                "a chat filtered out while the dialog is open must not be submitted"
+            );
+        }
+        dialog.close();
+        settle();
+        app.emit(Input::AddChatToList {
+            target: target.clone(),
+            list: "free".into(),
+            list_name: "Free".into(),
+        });
+        app.emit(Input::RemoveChatFromList {
+            target: target.clone(),
+            list: "member".into(),
+            list_name: "Member".into(),
+        });
+        settle();
+        while let Ok(command) = commands.try_recv() {
+            assert!(
+                !matches!(
+                    command,
+                    crate::backend::Command::AddChatToList { .. }
+                        | crate::backend::Command::RemoveChatFromList { .. }
+                ),
+                "stale list action sent a command"
+            );
+        }
+        app.emit(Input::NewListForChat(target));
+        settle();
+        assert!(
+            app.widget().visible_dialog().is_none(),
+            "stale create action must not open a dialog"
+        );
+        app.widget().destroy();
+    }
+
+    #[test]
+    #[ignore = "requires an isolated graphical process"]
+    fn unavailable_lists_keep_a_disabled_menu_item() {
+        use relm4::ComponentController;
+
+        fn settle() {
+            let context = gtk::glib::MainContext::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            while std::time::Instant::now() < deadline {
+                context.iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
+        let data = tempfile::tempdir().unwrap();
+        let _relm: RelmApp<Input> = RelmApp::new("dev.luminusos.ZapTide.UnavailableListsFixture");
+        relm4::main_application()
+            .register(None::<&gtk::gio::Cancellable>)
+            .unwrap();
+        let (backend, events) = Backend::detached();
+        TEST_BACKEND.with_borrow_mut(|slot| assert!(slot.replace(backend).is_none()));
+        let app = NativeApplication::builder().launch(Init {
+            dirs: AppDirs::under(data.path()),
+        });
+        app.widget().present();
+        let chat = "15550000002@s.whatsapp.net";
+        events.send(Event::AccountKnown(true)).unwrap();
+        events.send(Event::Link(LinkStatus::Connected)).unwrap();
+        events
+            .send(Event::Chats(vec![crate::model::Chat::new(
+                chat.into(),
+                "Synthetic chat".into(),
+            )]))
+            .unwrap();
+        crate::backend::Wake::wake(&app.model().notifier);
+        settle();
+        app.emit(Input::ChatRowMenu {
+            target: ChatTarget::new(app.model().active_account, chat),
+            x: 40.0,
+            y: 40.0,
+        });
+        settle();
+        let menu = app.model().chat_row_menu.upgrade().expect("menu");
+        let model = menu.menu_model().unwrap();
+        let entries: Vec<_> = (0..model.n_items())
+            .filter_map(|i| model.item_link(i, "section"))
+            .flat_map(|section| {
+                (0..section.n_items())
+                    .filter_map(|i| {
+                        let label = section
+                            .item_attribute_value(i, "label", None)?
+                            .str()?
+                            .to_owned();
+                        let action = section
+                            .item_attribute_value(i, "action", None)?
+                            .str()?
+                            .to_owned();
+                        Some((label, action))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert!(
+            entries.iter().any(|(label, action)| label
+                == "Add to list (lists aren’t available yet)"
+                && action == "chatrow.listsoff"),
+            "unavailable lists must remain visible with a disabled explanation: {entries:?}"
+        );
+        if let Ok(probe) = std::env::var("ZAPTIDE_TEST_UNAVAILABLE_ATSPI_PROBE") {
+            for (event, expected) in [
+                (None, "Add to list (lists aren’t available yet)"),
+                (
+                    Some(Event::CustomListsUpdating(true)),
+                    "Add to list (updating lists…)",
+                ),
+                (
+                    Some(Event::Link(LinkStatus::Disconnected {
+                        reason: String::new(),
+                    })),
+                    "Add to list (offline)",
+                ),
+            ] {
+                if let Some(event) = event {
+                    events.send(event).unwrap();
+                    crate::backend::Wake::wake(&app.model().notifier);
+                    settle();
+                    app.emit(Input::ChatRowMenu {
+                        target: ChatTarget::new(app.model().active_account, chat),
+                        x: 40.0,
+                        y: 40.0,
+                    });
+                    settle();
+                }
+                assert!(
+                    app.model()
+                        .chat_row_menu
+                        .upgrade()
+                        .is_some_and(|menu| menu.is_visible()),
+                    "menu did not reopen for {expected}"
+                );
+                let mut child = std::process::Command::new("python3")
+                    .arg(&probe)
+                    .arg(expected)
+                    .spawn()
+                    .unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                let status = loop {
+                    if let Some(status) = child.try_wait().unwrap() {
+                        break status;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "AT-SPI probe timed out"
+                    );
+                    gtk::glib::MainContext::default().iteration(false);
+                };
+                assert!(status.success(), "AT-SPI state probe failed for {expected}");
+            }
+        }
+        app.widget().destroy();
+    }
 
     #[test]
     #[ignore = "requires an isolated graphical process"]
@@ -1105,10 +1494,21 @@ mod account_selection_tests {
                 (0..section.n_items()).find_map(|i| section.item_link(i, "submenu"))
             })
             .expect("Add to list submenu");
-        let entries: Vec<_> = (0..submenu.n_items())
-            .map(|i| {
+        let flattened: Vec<_> = (0..submenu.n_items())
+            .filter_map(|i| submenu.item_link(i, "section"))
+            .collect();
+        assert!(
+            flattened[0]
+                .item_attribute_value(0, "custom", None)
+                .is_some(),
+            "list entries must use a custom slot for both the colored dot and check"
+        );
+        let entries: Vec<_> = flattened
+            .iter()
+            .flat_map(|section| (0..section.n_items()).map(move |i| (section, i)))
+            .map(|(section, i)| {
                 let text = |name| {
-                    submenu
+                    section
                         .item_attribute_value(i, name, None)
                         .and_then(|value| value.str().map(str::to_owned))
                 };
@@ -1118,27 +1518,66 @@ mod account_selection_tests {
         assert_eq!(
             entries,
             [
+                (None, None, None),
+                (None, None, None),
                 (
-                    Some("Saturday".into()),
-                    Some("chatrow.addtolist".into()),
+                    Some("_New List…".into()),
+                    Some("chatrow.newlist".into()),
                     None
                 ),
-                (
-                    Some("Sunday".into()),
-                    Some("listmember.m1".into()),
-                    Some("check".into())
-                ),
-            ]
+            ],
+            "the new-list entry comes last, in its own section"
         );
-        let target = submenu.item_attribute_value(0, "target", None).unwrap();
-        gtk::prelude::WidgetExt::activate_action(&menu, "listmember.m1", None).unwrap();
+        assert_eq!(flattened.len(), 2);
+        fn checks(
+            widget: &gtk::Widget,
+            found: &mut Vec<super::super::list_menu_check::ListMenuCheck>,
+        ) {
+            if let Ok(check) = widget
+                .clone()
+                .downcast::<super::super::list_menu_check::ListMenuCheck>()
+            {
+                found.push(check);
+            }
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                checks(&current, found);
+                child = current.next_sibling();
+            }
+        }
+        let mut rows = Vec::new();
+        checks(menu.upcast_ref(), &mut rows);
+        assert_eq!(rows.len(), 2);
+        assert!(!rows[0].is_active());
+        assert!(rows[1].is_active());
+        assert_eq!(
+            rows[0].accessible_role(),
+            gtk::AccessibleRole::MenuItemCheckbox
+        );
+        rows[0].emit_by_name::<()>("activate", &[]);
+        assert!(
+            !rows[0].is_active(),
+            "activation must not optimistically change membership"
+        );
         settle();
-        menu.popdown();
+        app.emit(Input::ChatRowMenu {
+            target: ChatTarget::new(account, chat),
+            x: 40.0,
+            y: 40.0,
+        });
+        settle();
+        let menu = app.model().chat_row_menu.upgrade().expect("reopened menu");
+        let mut rows = Vec::new();
+        checks(menu.upcast_ref(), &mut rows);
+        rows[1].emit_by_name::<()>("activate", &[]);
+        assert!(rows[1].is_active(), "removal is not confirmed yet");
+        settle();
         events.send(Event::CustomLists(Some(vec![]))).unwrap();
         crate::backend::Wake::wake(&app.model().notifier);
         settle();
         assert_eq!(app.model().custom_lists, Some(vec![]));
-        gtk::prelude::WidgetExt::activate_action(window, "chatrow.addtolist", Some(&target))
+        let stale = (account.0, chat, "free", "Saturday").to_variant();
+        gtk::prelude::WidgetExt::activate_action(window, "chatrow.addtolist", Some(&stale))
             .unwrap();
         settle();
         let mut requests = Vec::new();
@@ -1548,6 +1987,7 @@ mod account_selection_tests {
         adw::init().unwrap();
         let mut chats: TypedListView<ChatRow, gtk::SingleSelection> = TypedListView::new();
         let row = |index: usize| ChatRow {
+            kind: ChatRowKind::Chat,
             id: format!("synthetic-{index}"),
             last_activity: index as i64,
             name: format!("Chat {index}"),
@@ -1656,6 +2096,7 @@ mod account_selection_tests {
             .collect();
         if no_geometry {
             rows[299].preview = "Updated synthetic preview".into();
+            bridge.queue_draw();
         }
         let selected = rows.iter_mut().find(|row| row.id == id).unwrap();
         selected.open = !no_geometry;

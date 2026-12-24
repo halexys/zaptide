@@ -13,6 +13,10 @@ pub(super) struct ChatRowWidgets {
     pinned: gtk::Image,
     muted: gtk::Image,
     avatar: adw::Avatar,
+    details: gtk::Box,
+    archived_entry: gtk::Box,
+    archived_label: gtk::Label,
+    archived_count: gtk::Label,
 }
 
 impl RelmListItem for ChatRow {
@@ -88,8 +92,34 @@ impl RelmListItem for ChatRow {
             .visible(false)
             .build();
         details.append(&list_labels);
+        let archived_entry = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(10)
+            .hexpand(true)
+            .valign(gtk::Align::Center)
+            .visible(false)
+            .build();
+        // As wide as an avatar, so the icon sits under the avatars and the
+        // label above lines up with the chat names.
+        let archived_icon = gtk::Image::builder()
+            .icon_name("package-x-generic-symbolic")
+            .width_request(40)
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .build();
+        let archived_label = gtk::Label::builder()
+            .halign(gtk::Align::Start)
+            .hexpand(true)
+            .build();
+        let archived_count = gtk::Label::builder().valign(gtk::Align::Center).build();
+        archived_count.add_css_class("zaptide-unread-pill");
+        archived_count.add_css_class("muted");
+        archived_count.add_css_class("compact");
+        archived_entry.append(&archived_icon);
+        archived_entry.append(&archived_label);
+        archived_entry.append(&archived_count);
         root.append(&avatar);
         root.append(&details);
+        root.append(&archived_entry);
         (
             root,
             ChatRowWidgets {
@@ -102,6 +132,10 @@ impl RelmListItem for ChatRow {
                 pinned,
                 muted,
                 avatar,
+                details,
+                archived_entry,
+                archived_label,
+                archived_count,
             },
         )
     }
@@ -115,19 +149,46 @@ impl RelmListItem for ChatRow {
         } else {
             root.remove_css_class("zaptide-chat-open");
         }
+        let entry = match self.kind {
+            ChatRowKind::ArchivedEntry { unread } => Some(unread),
+            ChatRowKind::Chat => None,
+        };
+        widgets.avatar.set_visible(entry.is_none());
+        widgets.details.set_visible(entry.is_none());
+        widgets.archived_entry.set_visible(entry.is_some());
+        if let Some(unread) = entry {
+            root.add_css_class("zaptide-archived-entry");
+            widgets.archived_label.set_label(&self.name);
+            widgets.archived_count.set_visible(unread > 0);
+            widgets.archived_count.set_label(&unread.to_string());
+            widgets
+                .archived_count
+                .update_property(&[gtk::accessible::Property::Label(
+                    &crate::i18n::ngettext(
+                        "{count} archived chat with unread messages",
+                        "{count} archived chats with unread messages",
+                        unread,
+                    )
+                    .replace("{count}", &unread.to_string()),
+                )]);
+            return;
+        }
+        root.remove_css_class("zaptide-archived-entry");
         widgets.name.set_label(&self.name);
         widgets.preview.set_label(&self.preview);
         while let Some(child) = widgets.list_labels.first_child() {
             widgets.list_labels.remove(&child);
         }
-        for name in &self.list_labels {
+        for tag in &self.list_labels {
             let label = gtk::Label::builder()
-                .label(name)
-                .tooltip_text(name)
+                .label(&tag.name)
+                .tooltip_text(&tag.name)
                 .ellipsize(gtk::pango::EllipsizeMode::End)
                 .max_width_chars(28)
                 .css_classes(["zaptide-list-chip"])
                 .build();
+            label.add_css_class(crate::model::list_color::list_color_class(tag.slot));
+            label.update_property(&[gtk::accessible::Property::Label(&tag.name)]);
             widgets.list_labels.append(&label);
         }
         widgets
@@ -175,6 +236,10 @@ pub(super) struct MessageRowWidgets {
     avatar: adw::Avatar,
     leading_space: gtk::Box,
     trailing_space: gtk::Box,
+    reply_before: gtk::Button,
+    reply_after: gtk::Button,
+    reply_target: ReplyTarget,
+    reply_generation: std::rc::Rc<std::cell::Cell<u64>>,
     check: gtk::CheckButton,
     bubble: gtk::Box,
     header: gtk::Box,
@@ -187,6 +252,10 @@ pub(super) struct MessageRowWidgets {
     status: gtk::DrawingArea,
     status_icon: gtk::Image,
     media: gtk::Box,
+    upload_ring: gtk::DrawingArea,
+    upload_fraction: std::rc::Rc<std::cell::Cell<f64>>,
+    hd: gtk::Button,
+    hd_targets: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
     audio: gtk::Box,
     audio_controls: Option<crate::native_media_widgets::AudioControls>,
     rendered_message: Option<crate::model::Message>,
@@ -197,6 +266,40 @@ pub(super) struct MessageRowWidgets {
     menu_target: MenuTarget,
     hover: reaction_drawer::HoverSlot,
     text_click_focus: TextClickFocus,
+}
+
+/// A circle that fills clockwise as `fraction` grows.
+fn upload_ring(fraction: std::rc::Rc<std::cell::Cell<f64>>) -> gtk::DrawingArea {
+    let ring = gtk::DrawingArea::builder()
+        .accessible_role(gtk::AccessibleRole::ProgressBar)
+        .content_width(48)
+        .content_height(48)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .visible(false)
+        .build();
+    ring.set_draw_func(move |_, context, width, height| {
+        use std::f64::consts::{FRAC_PI_2, TAU};
+        let (x, y) = (f64::from(width) / 2.0, f64::from(height) / 2.0);
+        let radius = x.min(y);
+        context.set_source_rgba(0.0, 0.0, 0.0, 0.6);
+        context.arc(x, y, radius, 0.0, TAU);
+        let _ = context.fill();
+        context.set_line_width(4.0);
+        context.set_source_rgba(1.0, 1.0, 1.0, 0.3);
+        context.arc(x, y, radius - 6.0, 0.0, TAU);
+        let _ = context.stroke();
+        context.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+        context.arc(
+            x,
+            y,
+            radius - 6.0,
+            -FRAC_PI_2,
+            -FRAC_PI_2 + TAU * fraction.get(),
+        );
+        let _ = context.stroke();
+    });
+    ring
 }
 
 type TextClickFocus = std::rc::Rc<std::cell::RefCell<Option<FocusOnClickGuard>>>;
@@ -239,6 +342,8 @@ impl MessageRowWidgets {
         message: &crate::model::Message,
         album: &[crate::model::Message],
         send: RowAction,
+        sticker_sound: Option<&crate::native_sticker_sound::StickerSoundState>,
+        sticker_registry: &super::StickerSoundRegistry,
     ) {
         let same_album = self.rendered_album.len() == album.len()
             && self
@@ -304,6 +409,14 @@ impl MessageRowWidgets {
         self.decode_token = Some(rendered.decode_token);
         self.rendered_message = Some(message.clone());
         self.rendered_album = album.to_vec();
+        if let Some(button) = rendered.sticker_sound {
+            if let Some(state) = sticker_sound {
+                button.update(state);
+            }
+            sticker_registry
+                .borrow_mut()
+                .insert(message.id.clone(), button);
+        }
     }
 
     fn set_body(&mut self, id: &str, text: &str, mentions: &[crate::safety::MentionLabel]) {
@@ -344,6 +457,122 @@ impl MessageRowWidgets {
 /// The bound message and its sender, read by the row's context-menu gesture.
 type RowAction = std::rc::Rc<dyn Fn(Input)>;
 type MenuTarget = std::rc::Rc<std::cell::RefCell<Option<(String, RowAction)>>>;
+type ReplyTarget = std::rc::Rc<std::cell::RefCell<Option<(ChatTarget, String, RowAction)>>>;
+
+fn install_touch_reply(
+    bubble: &gtk::Box,
+    before: &gtk::Button,
+    after: &gtk::Button,
+    target: &ReplyTarget,
+    generation: &std::rc::Rc<std::cell::Cell<u64>>,
+) -> gtk::GestureDrag {
+    use super::swipe_reply::{SwipeDecision, SwipeReply};
+    use std::{cell::RefCell, rc::Rc};
+
+    let drag = gtk::GestureDrag::new();
+    drag.set_touch_only(true);
+    drag.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let state = Rc::new(RefCell::new(
+        None::<(SwipeReply, u64, ChatTarget, String, bool)>,
+    ));
+    drag.connect_drag_begin({
+        let state = state.clone();
+        let target = target.clone();
+        let generation = generation.clone();
+        move |gesture, _, _| {
+            *state.borrow_mut() = target.borrow().as_ref().map(|(chat, id, _)| {
+                (
+                    SwipeReply::default(),
+                    generation.get(),
+                    chat.clone(),
+                    id.clone(),
+                    false,
+                )
+            });
+            if state.borrow().is_none() {
+                gesture.set_state(gtk::EventSequenceState::Denied);
+            }
+        }
+    });
+    drag.connect_drag_update({
+        let state = state.clone();
+        let generation = generation.clone();
+        let before = before.downgrade();
+        let after = after.downgrade();
+        move |gesture, x, y| {
+            let (decision, already_claimed) = {
+                let mut state = state.borrow_mut();
+                match state.as_mut() {
+                    Some((swipe, current, _, _, claimed)) if *current == generation.get() => {
+                        (swipe.update(x, y), *claimed)
+                    }
+                    _ => (SwipeDecision::Deny, false),
+                }
+            };
+            match decision {
+                SwipeDecision::Pending => {}
+                SwipeDecision::Claim => {
+                    if !already_claimed && gesture.set_state(gtk::EventSequenceState::Claimed) {
+                        if let Some((_, _, _, _, claimed)) = state.borrow_mut().as_mut() {
+                            *claimed = true;
+                        }
+                        for button in [before.upgrade(), after.upgrade()].into_iter().flatten() {
+                            button.add_css_class("swiping");
+                        }
+                    }
+                }
+                SwipeDecision::Deny => {
+                    gesture.set_state(gtk::EventSequenceState::Denied);
+                }
+            }
+        }
+    });
+    drag.connect_drag_end({
+        let state = state.clone();
+        let target = target.clone();
+        let generation = generation.clone();
+        let before = before.downgrade();
+        let after = after.downgrade();
+        move |_, x, y| {
+            for button in [before.upgrade(), after.upgrade()].into_iter().flatten() {
+                button.remove_css_class("swiping");
+            }
+            if let Some((swipe, current, chat, id, true)) = state.borrow_mut().take()
+                && current == generation.get()
+                && swipe.should_reply(x, y)
+                && let Some((bound_chat, bound_id, send)) = target.borrow().as_ref()
+                && *bound_chat == chat
+                && *bound_id == id
+            {
+                send(Input::ReplyTo(chat, id));
+            }
+        }
+    });
+    drag.connect_cancel({
+        let state = state.clone();
+        let before = before.downgrade();
+        let after = after.downgrade();
+        move |_, _| {
+            state.borrow_mut().take();
+            for button in [before.upgrade(), after.upgrade()].into_iter().flatten() {
+                button.remove_css_class("swiping");
+            }
+        }
+    });
+    let long_press = gtk::GestureLongPress::new();
+    long_press.set_touch_only(true);
+    long_press.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let reply_drag = drag.downgrade();
+    long_press.connect_pressed(move |gesture, _, _| {
+        if let Some(drag) = reply_drag.upgrade() {
+            drag.set_state(gtk::EventSequenceState::Denied);
+        }
+        gesture.set_state(gtk::EventSequenceState::Denied);
+    });
+    bubble.add_controller(long_press);
+    bubble.add_controller(drag.clone());
+    drag
+}
 
 impl RelmListItem for MessageRow {
     type Root = gtk::Box;
@@ -394,6 +623,20 @@ impl RelmListItem for MessageRow {
         let avatar = adw::Avatar::new(36, None, true);
         avatar.set_valign(gtk::Align::Start);
         row.append(&avatar);
+        let make_reply = || {
+            let label = gettext("Reply");
+            let button = gtk::Button::builder()
+                .icon_name("mail-reply-sender-symbolic")
+                .tooltip_text(&label)
+                .valign(gtk::Align::Center)
+                .css_classes(["flat", "circular", "zaptide-quick-reply"])
+                .build();
+            button.update_property(&[gtk::accessible::Property::Label(&label)]);
+            button
+        };
+        let reply_before = make_reply();
+        let reply_after = make_reply();
+        row.append(&reply_before);
         let bubble = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(2)
@@ -418,7 +661,19 @@ impl RelmListItem for MessageRow {
         let body = crate::native_media_widgets::text_bubble::TextBubble::new();
         bubble.append(&body);
         let media = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        bubble.append(&media);
+        let media_overlay = gtk::Overlay::new();
+        media_overlay.set_child(Some(&media));
+        let upload_fraction: std::rc::Rc<std::cell::Cell<f64>> = Default::default();
+        let upload_ring = upload_ring(upload_fraction.clone());
+        media_overlay.add_overlay(&upload_ring);
+        bubble.append(&media_overlay);
+        let hd = gtk::Button::builder()
+            .halign(gtk::Align::Start)
+            .css_classes(["flat", "caption"])
+            .visible(false)
+            .build();
+        bubble.append(&hd);
+        let hd_targets: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
         let audio = gtk::Box::new(gtk::Orientation::Vertical, 0);
         bubble.append(&audio);
         let footer = FooterLabels::new();
@@ -452,11 +707,29 @@ impl RelmListItem for MessageRow {
             .child(&column)
             .build();
         row.append(&clamp);
+        row.append(&reply_after);
         let trailing_space = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         trailing_space.set_hexpand(true);
         row.append(&trailing_space);
         root.append(&row);
         let menu_target: MenuTarget = std::rc::Rc::default();
+        let reply_target: ReplyTarget = Default::default();
+        let reply_generation = std::rc::Rc::new(std::cell::Cell::new(0_u64));
+        let reply_drag = install_touch_reply(
+            &bubble,
+            &reply_before,
+            &reply_after,
+            &reply_target,
+            &reply_generation,
+        );
+        for button in [&reply_before, &reply_after] {
+            let target = reply_target.clone();
+            button.connect_clicked(move |_| {
+                if let Some((chat, id, sender)) = target.borrow().as_ref() {
+                    sender(Input::ReplyTo(chat.clone(), id.clone()));
+                }
+            });
+        }
         let text_click_focus: TextClickFocus = Default::default();
         let text_click = gtk::GestureClick::new();
         text_click.set_button(gtk::gdk::BUTTON_PRIMARY);
@@ -541,10 +814,14 @@ impl RelmListItem for MessageRow {
         let gesture_target = menu_target.clone();
         let focus_row = root.downgrade();
         let context_body = body.downgrade();
+        let reply_drag = reply_drag.downgrade();
         context_click.connect_pressed(move |gesture, _, x, y| {
             // Claim the click so a selectable label cannot also open its own
             // context menu over ours; two grabbing popovers freeze the app.
             gesture.set_state(gtk::EventSequenceState::Claimed);
+            if let Some(drag) = reply_drag.upgrade() {
+                drag.reset();
+            }
             if let (Some((id, sender)), Some(row)) =
                 (gesture_target.borrow().clone(), gesture.widget())
             {
@@ -634,6 +911,13 @@ impl RelmListItem for MessageRow {
             gtk::glib::Propagation::Proceed
         });
         root.add_controller(menu_keys);
+        let targets = hd_targets.clone();
+        let hd_menu_target = menu_target.clone();
+        hd.connect_clicked(move |_| {
+            if let Some((_, sender)) = hd_menu_target.borrow().clone() {
+                sender(Input::DownloadHd(targets.borrow().clone()));
+            }
+        });
         let action_generation = std::rc::Rc::new(std::cell::Cell::new(0));
         (
             root,
@@ -643,6 +927,10 @@ impl RelmListItem for MessageRow {
                 avatar,
                 leading_space,
                 trailing_space,
+                reply_before,
+                reply_after,
+                reply_target,
+                reply_generation,
                 check,
                 bubble,
                 header,
@@ -655,6 +943,10 @@ impl RelmListItem for MessageRow {
                 status,
                 status_icon,
                 media,
+                upload_ring,
+                upload_fraction,
+                hd,
+                hd_targets,
                 audio,
                 audio_controls: None,
                 rendered_message: None,
@@ -670,6 +962,11 @@ impl RelmListItem for MessageRow {
     }
 
     fn bind(&mut self, widgets: &mut Self::Widgets, root: &mut Self::Root) {
+        widgets
+            .reply_generation
+            .set(widgets.reply_generation.get().wrapping_add(1));
+        widgets.reply_before.remove_css_class("swiping");
+        widgets.reply_after.remove_css_class("swiping");
         root.set_widget_name(&self.id);
         fade_in_if_arriving(root, &self.id);
         root.remove_css_class("zaptide-message-flash");
@@ -683,6 +980,23 @@ impl RelmListItem for MessageRow {
             }),
         ]);
         let outgoing = self.message.from_me;
+        let reply_available = self.selected.is_none()
+            && !crate::model::is_channel_id(&self.message.chat)
+            && !matches!(self.message.content, crate::model::Content::System { .. });
+        widgets
+            .reply_before
+            .set_visible(reply_available && outgoing);
+        widgets
+            .reply_after
+            .set_visible(reply_available && !outgoing);
+        let sender = self.pointer_sender.clone();
+        *widgets.reply_target.borrow_mut() = reply_available.then(|| {
+            (
+                ChatTarget::new(self.account, self.message.chat.clone()),
+                self.id.clone(),
+                std::rc::Rc::new(move |input| sender.input(input)) as RowAction,
+            )
+        });
         widgets.bubble.set_halign(if outgoing {
             gtk::Align::End
         } else {
@@ -795,6 +1109,9 @@ impl RelmListItem for MessageRow {
             && previous.id != self.id
         {
             self.audio_registry.borrow_mut().remove(&previous.id);
+            self.sticker_sound_registry
+                .borrow_mut()
+                .remove(&previous.id);
         }
         let sender = self.pointer_sender.clone();
         let account = self.account;
@@ -813,7 +1130,44 @@ impl RelmListItem for MessageRow {
                 };
                 sender.input(input);
             }),
+            self.sticker_sound.as_ref(),
+            &self.sticker_sound_registry,
         );
+        widgets
+            .media
+            .set_opacity(if self.upload.is_some() { 0.45 } else { 1.0 });
+        widgets.upload_ring.set_visible(self.upload.is_some());
+        if let Some(percent) = self.upload {
+            widgets.upload_fraction.set(f64::from(percent) / 100.0);
+            let label = gettext("Sending: {percent}%").replace("{percent}", &percent.to_string());
+            widgets.upload_ring.set_tooltip_text(Some(&label));
+            widgets.upload_ring.update_property(&[
+                gtk::accessible::Property::Label(&label),
+                gtk::accessible::Property::ValueMin(0.0),
+                gtk::accessible::Property::ValueMax(100.0),
+                gtk::accessible::Property::ValueNow(f64::from(percent)),
+            ]);
+            widgets.upload_ring.queue_draw();
+        }
+        widgets.hd.set_visible(self.hd.is_some());
+        if let Some(offer) = &self.hd {
+            let label = if offer.downloading {
+                gettext("Downloading HD…")
+            } else {
+                gettext("HD · {size}").replace("{size}", &crate::util::bytes(offer.size))
+            };
+            widgets.hd.set_label(&label);
+            widgets
+                .hd
+                .set_tooltip_text(Some(&gettext("Download in HD")));
+            widgets.hd.set_sensitive(!offer.downloading);
+            widgets.hd_targets.replace(offer.messages.clone());
+        }
+        if let Some(sound) = &self.sticker_sound
+            && let Some(button) = self.sticker_sound_registry.borrow().get(&self.id)
+        {
+            button.update(sound);
+        }
         if let Some(voice) = &self.audio {
             if widgets.audio_controls.is_none() {
                 let sender = self.pointer_sender.clone();
@@ -852,6 +1206,12 @@ impl RelmListItem for MessageRow {
     }
 
     fn unbind(&mut self, widgets: &mut Self::Widgets, _root: &mut Self::Root) {
+        widgets
+            .reply_generation
+            .set(widgets.reply_generation.get().wrapping_add(1));
+        widgets.reply_before.remove_css_class("swiping");
+        widgets.reply_after.remove_css_class("swiping");
+        *widgets.reply_target.borrow_mut() = None;
         widgets.unbind_body();
         widgets.clear_poll_choices();
     }
@@ -909,13 +1269,15 @@ mod tests {
             }
             (choices, vote)
         };
-        widgets.bind_media(&message, &[], send.clone());
+        let no_sound = None;
+        let no_registry = super::super::StickerSoundRegistry::default();
+        widgets.bind_media(&message, &[], send.clone(), no_sound, &no_registry);
         let (choices, _) = controls(&widgets);
         choices[1].set_active(true);
         if let crate::model::Content::Poll { state, .. } = &mut message.content {
             state.counts = vec![1, 0];
         }
-        widgets.bind_media(&message, &[], send.clone());
+        widgets.bind_media(&message, &[], send.clone(), no_sound, &no_registry);
         let (choices, vote) = controls(&widgets);
         assert!(choices[1].is_active());
         let vote = vote.unwrap();
@@ -928,7 +1290,7 @@ mod tests {
         if let crate::model::Content::Poll { options, .. } = &mut message.content {
             options[1] = "changed".into();
         }
-        widgets.bind_media(&message, &[], send.clone());
+        widgets.bind_media(&message, &[], send.clone(), no_sound, &no_registry);
         assert!(
             controls(&widgets)
                 .0
@@ -937,7 +1299,7 @@ mod tests {
         );
         controls(&widgets).0[0].set_active(true);
         message.id = "other".into();
-        widgets.bind_media(&message, &[], send.clone());
+        widgets.bind_media(&message, &[], send.clone(), no_sound, &no_registry);
         assert!(
             controls(&widgets)
                 .0
@@ -948,12 +1310,12 @@ mod tests {
         if let crate::model::Content::Poll { state, .. } = &mut message.content {
             state.selected = vec![0];
         }
-        widgets.bind_media(&message, &[], send.clone());
+        widgets.bind_media(&message, &[], send.clone(), no_sound, &no_registry);
         assert_eq!(*widgets.poll_choices.borrow(), None);
         if let crate::model::Content::Poll { state, .. } = &mut message.content {
             state.selected.clear();
         }
-        widgets.bind_media(&message, &[], send);
+        widgets.bind_media(&message, &[], send, no_sound, &no_registry);
         controls(&widgets).0[0].set_active(true);
         widgets.clear_poll_choices();
         assert_eq!(*widgets.poll_choices.borrow(), None);
@@ -1318,6 +1680,19 @@ mod tests {
         let widgets = current.borrow();
         let widgets = widgets.as_ref().unwrap();
         let controllers = widgets.bubble.observe_controllers();
+        let long_press = (0..controllers.n_items())
+            .find_map(|i| {
+                controllers
+                    .item(i)?
+                    .downcast::<gtk::GestureLongPress>()
+                    .ok()
+            })
+            .expect("touch selection must have a long-press controller");
+        assert!(long_press.is_touch_only());
+        assert_eq!(
+            long_press.propagation_phase(),
+            gtk::PropagationPhase::Capture
+        );
         let context_click = (0..controllers.n_items())
             .filter_map(|i| controllers.item(i)?.downcast::<gtk::GestureClick>().ok())
             .find(|click| click.button() == gtk::gdk::BUTTON_SECONDARY)

@@ -35,6 +35,11 @@ impl ReadElsewhere {
 
 impl Worker {
     pub(super) fn mark_read(&mut self, chat: ChatId, receipts: bool) {
+        if crate::model::is_channel_id(&chat) {
+            let _ = self.archive.mark_read(&chat);
+            self.emit_chat(&chat);
+            return;
+        }
         let Ok(Some(row)) = self.archive.chat(&chat) else {
             return;
         };
@@ -159,6 +164,34 @@ impl Worker {
     pub(super) fn file_receipt(&mut self, receipt: &wa_events::Receipt) {
         self.learn_source(&receipt.source);
         let chat = self.canonical(&receipt.source.chat);
+        if receipt.source.chat.is_status_broadcast()
+            && matches!(receipt.r#type, ReceiptType::Read | ReceiptType::Played)
+            && !receipt.source.is_from_me
+        {
+            // Someone saw our update: record them as a viewer.
+            let viewer = self.canonical(&receipt.source.sender);
+            if !self.is_me(&viewer) {
+                let me = self.me();
+                let mut seen = Vec::new();
+                for id in &receipt.message_ids {
+                    if let Some(record) = self.statuses.get_mut(&me, id)
+                        && !record.viewers.contains(&viewer)
+                    {
+                        record.viewers.push(viewer.clone());
+                        seen.push(id.clone());
+                    }
+                }
+                if !seen.is_empty() {
+                    for id in &seen {
+                        if let Some(record) = self.statuses.get(&me, id) {
+                            self.persist_status(&me, record);
+                        }
+                    }
+                    self.emit_statuses();
+                }
+            }
+            return;
+        }
         log::debug!(
             "receipt {:?} from {} (chat {chat}, from me: {}, offline: {}) for {:?}",
             receipt.r#type,
@@ -273,6 +306,9 @@ impl Worker {
 impl Worker {
     /// Sends a played receipt for an incoming voice message.
     pub(super) fn mark_played(&mut self, chat: ChatId, message: String, sender: String) {
+        if crate::model::is_channel_id(&chat) {
+            return;
+        }
         let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(&chat)) else {
             return;
         };

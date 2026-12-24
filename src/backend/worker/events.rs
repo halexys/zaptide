@@ -1,8 +1,40 @@
 use super::*;
 
 impl Worker {
+    /// Whether this event is a snapshot mutation from a full app-state
+    /// sync, as opposed to a live change from another device.
+    fn is_full_sync_mutation(event: &wa_events::Event) -> bool {
+        use wa_events::Event as E;
+        match event {
+            E::ArchiveUpdate(update) => update.from_full_sync,
+            E::PinUpdate(update) => update.from_full_sync,
+            E::MuteUpdate(update) => update.from_full_sync,
+            E::StarUpdate(update) => update.from_full_sync,
+            E::ClearChatUpdate(update) => update.from_full_sync,
+            E::DeleteChatUpdate(update) => update.from_full_sync,
+            E::DeleteMessageForMeUpdate(update) => update.from_full_sync,
+            E::DisableLinkPreviewsUpdate(update) => update.from_full_sync,
+            E::LockChatUpdate(update) => update.from_full_sync,
+            E::MarkChatAsReadUpdate(update) => update.from_full_sync,
+            E::ContactUpdate(update) => update.from_full_sync,
+            E::FavoriteStickerUpdate(update) => update.from_full_sync,
+            E::RemoveRecentStickerUpdate(update) => update.from_full_sync,
+            E::LabelEditUpdate(update) => update.from_full_sync,
+            E::LabelAssociationUpdate(update) => update.from_full_sync,
+            E::UserStatusMuteUpdate(update) => update.from_full_sync,
+            E::StatusPrivacyUpdate(update) => update.from_full_sync,
+            _ => false,
+        }
+    }
+
     pub(super) async fn handle_wa_event(&mut self, event: Arc<wa_events::Event>) {
         use wa_events::Event as E;
+        // A full-sync snapshot arrives as a flood of per-chat mutations.
+        // Hold their chat updates and emit in batches on the tick instead
+        // of paying a full chat query per mutation on this thread.
+        if Self::is_full_sync_mutation(&event) && self.deferred_snapshots.is_none() {
+            self.deferred_snapshots = Some(DeferredSnapshots::default());
+        }
         match &*event {
             E::PairingQrCode(qr) => {
                 self.qr = Some(qr.code.clone());
@@ -48,6 +80,7 @@ impl Worker {
                 self.qr = None;
                 self.pair_code = None;
                 self.pairing_phone = None;
+                self.mark_new_link_for_lists();
                 self.remember_identity(Some(pair.id.clone()), Some(pair.lid.clone()), None);
                 self.set_status(LinkStatus::Connecting);
             }
@@ -67,17 +100,30 @@ impl Worker {
                     return;
                 }
                 self.remember_identity(pn, lid, name);
+                let identity_started = Instant::now();
+                let mut known = 0usize;
+                let mut consulted = 0usize;
                 if let Ok(chats) = self.archive.chats() {
                     for chat in chats {
                         if let Some(jid) = Self::jid_of(&chat.id) {
-                            self.learn_cached_identity(&jid).await;
+                            if self.learn_cached_identity(&jid).await {
+                                consulted += 1;
+                            } else {
+                                known += 1;
+                            }
                         }
                     }
                 }
+                log::info!(
+                    "connected identity pass: {known} known, {consulted} consulted in {:?}",
+                    identity_started.elapsed()
+                );
                 self.set_status(LinkStatus::Connected);
+                self.emit_status_privacy();
                 self.fetch_subscribed_newsletters();
                 self.fetch_group_names();
                 self.refresh_legacy_preferences();
+                self.recover_address_book();
                 self.retry_avatars();
                 self.pump_read_sync();
                 self.emit_calls();
@@ -126,7 +172,12 @@ impl Worker {
                 }
                 self.refresh_custom_lists().await;
             }
-            E::LabelEditUpdate(_) | E::LabelAssociationUpdate(_) | E::AppStateSyncFailed(_) => {
+            E::LabelEditUpdate(_) | E::LabelAssociationUpdate(_) => {
+                if !self.defers_label_reread() {
+                    self.refresh_custom_lists().await;
+                }
+            }
+            E::AppStateSyncFailed(_) => {
                 self.refresh_custom_lists().await;
             }
             E::Disconnected(disconnected) => {
@@ -167,10 +218,25 @@ impl Worker {
                 ));
             }
             E::Messages(batch) => {
+                // Offline batches used to emit a full chat query and a full
+                // status snapshot per message. Hold both until the batch
+                // is filed, then emit once per chat and once overall.
+                self.deferred_snapshots
+                    .get_or_insert_with(DeferredSnapshots::default);
                 for inbound in batch.messages.iter() {
-                    self.learn_cached_identity(&inbound.info.source.chat).await;
+                    let _ = self.learn_cached_identity(&inbound.info.source.chat).await;
+                    if self.apply_status_revoke(&inbound.message, &inbound.info) {
+                        continue;
+                    }
+                    if inbound.info.source.chat.is_status_broadcast() {
+                        self.learn_source(&inbound.info.source);
+                        // Sender-level statuses never enter the chat transcript.
+                        self.ingest_status(&inbound.message, &inbound.info);
+                        continue;
+                    }
                     self.ingest(&inbound.message, &inbound.info);
                 }
+                self.flush_snapshots();
             }
             E::UndecryptableMessage(undecryptable) => {
                 // A view-once body is never delivered to a linked device, so
@@ -201,7 +267,10 @@ impl Worker {
                     ),
                 });
             }
-            E::DisableLinkPreviewsUpdate(update) => {
+            E::DisableLinkPreviewsUpdate(update)
+                if !update.from_full_sync
+                    || (!self.drops_replayed_mutation(true) && self.can_seed_link_previews()) =>
+            {
                 self.emit(Event::LinkPreviewsChanged(!update.previews_disabled));
             }
             E::Presence(presence) => {
@@ -262,10 +331,33 @@ impl Worker {
             }
             E::ArchiveUpdate(update) => {
                 let chat = self.canonical(&update.jid);
-                let _ = self
-                    .archive
-                    .set_archived(&chat, update.action.archived.unwrap_or(false));
-                self.emit_chat(&chat);
+                let archived = update.action.archived.unwrap_or(false);
+                let active = self
+                    .archived_sends
+                    .iter()
+                    .filter(|(id, send)| !send.invalidated && self.canonical_str(id) == chat)
+                    .map(|(_, send)| send)
+                    .max_by_key(|send| send.sequence);
+                if let Some(active) = active {
+                    if archived != active.intended
+                        || !matches!(self.archive.chat(&chat), Ok(Some(row)) if row.archived == active.intended)
+                    {
+                        self.emit(Event::Error(
+                            crate::backend::ARCHIVE_REMOTE_UNCERTAIN.into(),
+                        ));
+                    }
+                } else {
+                    if self
+                        .archive
+                        .observe_remote_archived(&chat, &self.chat_name(&chat, None), archived)
+                        .is_err()
+                    {
+                        self.emit(Event::Error(
+                            crate::backend::ARCHIVE_REMOTE_UNCERTAIN.into(),
+                        ));
+                    }
+                    self.emit_chat(&chat);
+                }
             }
             E::StarUpdate(update) => {
                 let chat = self.canonical(&update.chat_jid);
@@ -284,9 +376,16 @@ impl Worker {
                         local: false,
                     });
                     // The star may be on a sticker, which the picker lists.
-                    self.fetch_missing_stickers();
+                    // Downloads are centralised in flush_stickers so a
+                    // flood of stars does not re-list them per event.
                     self.stickers_dirty = true;
                 }
+            }
+            E::FavoriteStickerUpdate(update) => {
+                self.apply_favorite_sticker(update);
+            }
+            E::RemoveRecentStickerUpdate(update) => {
+                self.apply_remove_recent_sticker(update);
             }
             E::PinUpdate(update) => {
                 let chat = self.canonical(&update.jid);
@@ -311,6 +410,13 @@ impl Worker {
                     .set_muted_at(&chat, until, update.timestamp.as_millis());
                 self.emit_chat(&chat);
             }
+            E::UserStatusMuteUpdate(update) => {
+                let sender = self.canonical(&update.jid);
+                self.set_status_muted(sender, update.muted);
+            }
+            E::StatusPrivacyUpdate(update) => {
+                self.emit_status_privacy_from(Some(&update.action));
+            }
             E::LockChatUpdate(update) => {
                 let chat = self.canonical(&update.jid);
                 self.ensure_chat(&chat, None);
@@ -333,6 +439,7 @@ impl Worker {
                     return;
                 };
                 if self.archive.delete_chat(&chat, through).unwrap_or(false) {
+                    self.invalidate_archived(&chat);
                     self.emit(Event::ChatDeleted(chat));
                 } else {
                     self.emit(Event::RefreshTranscript);
@@ -458,16 +565,51 @@ impl Worker {
                 self.renew_presence();
             }
             E::OfflineSyncCompleted(_) => {
+                // The full chat list supersedes held per-chat updates, but
+                // nothing else would emit a status snapshot that was held.
+                let held_statuses = self
+                    .deferred_snapshots
+                    .take()
+                    .is_some_and(|held| held.statuses);
+                self.full_chats_pending = false;
                 self.emit_chats();
+                if held_statuses {
+                    self.emit_statuses();
+                }
                 self.flush_call_history();
                 self.refresh_custom_lists().await;
+            }
+            E::NewsletterLiveUpdate(update) => {
+                self.on_newsletter_live_update(update);
             }
             E::IncomingCall(call) => self.on_call_signal(call),
             E::MissedCall(missed) => self.on_missed_call(missed),
             E::CallEndedElsewhere(ended) => self.on_call_elsewhere(ended),
-            E::CallLogSync(sync) => self.on_call_log(sync),
+            E::CallLogSync(sync) if !self.drops_replayed_mutation(sync.from_full_sync) => {
+                self.on_call_log(sync);
+            }
             _ => {}
         }
+    }
+}
+
+impl Worker {
+    fn can_seed_link_previews(&self) -> bool {
+        // A snapshot timestamp can be the time of receipt. Use a full sync
+        // only to seed the preference, never to replace a saved local value.
+        self.archive
+            .meta(LOCAL_LINK_PREVIEWS)
+            .is_ok_and(|value| value.is_none())
+            && self
+                .dirs
+                .account_settings_file()
+                .try_exists()
+                .is_ok_and(|saved| !saved)
+            && self
+                .dirs
+                .settings_file()
+                .try_exists()
+                .is_ok_and(|saved| !saved)
     }
 }
 

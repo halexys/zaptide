@@ -109,6 +109,22 @@ pub(super) fn install_chat_row_actions(
         });
         group.add_action(&action);
     }
+    let review = gtk::gio::SimpleAction::new(
+        "archive-uncertainty",
+        Some(&<(u32, String, String)>::static_variant_type()),
+    );
+    let review_sender = sender.clone();
+    review.connect_activate(move |_, parameter| {
+        if let Some((account, chat, token)) =
+            parameter.and_then(gtk::glib::Variant::get::<(u32, String, String)>)
+        {
+            review_sender.input(Input::ReviewArchiveUncertainty(
+                ChatTarget::new(crate::account::AccountId(account), chat),
+                token,
+            ));
+        }
+    });
+    group.add_action(&review);
     let add = gtk::gio::SimpleAction::new(
         "addtolist",
         Some(&<(u32, String, String, String)>::static_variant_type()),
@@ -127,6 +143,23 @@ pub(super) fn install_chat_row_actions(
         }
     });
     group.add_action(&add);
+    let new_list =
+        gtk::gio::SimpleAction::new("newlist", Some(&<(u32, String)>::static_variant_type()));
+    let new_list_sender = sender.clone();
+    new_list.connect_activate(move |_, parameter| {
+        if let Some((account, chat)) = parameter.and_then(gtk::glib::Variant::get::<(u32, String)>)
+        {
+            let target = ChatTarget::new(crate::account::AccountId(account), chat);
+            new_list_sender.input(Input::NewListForChat(target));
+        }
+    });
+    group.add_action(&new_list);
+    let unavailable = gtk::gio::SimpleAction::new("newlistoff", None);
+    unavailable.set_enabled(false);
+    group.add_action(&unavailable);
+    let unavailable = gtk::gio::SimpleAction::new("listsoff", None);
+    unavailable.set_enabled(false);
+    group.add_action(&unavailable);
     let member = gtk::gio::SimpleAction::new_stateful("inlist", None, &true.to_variant());
     member.set_enabled(false);
     group.add_action(&member);
@@ -163,6 +196,7 @@ pub(super) fn install_window_actions(
     add("chat-clear", input(|| Input::ClearSelectedChat));
     add("chat-delete", input(|| Input::DeleteSelectedChat));
     add("chat-close", input(|| Input::CloseChat));
+    add("show-archived-chats", input(|| Input::ShowArchivedChats));
     add("copy-transcript", input(|| Input::CopyTranscript));
     add("close", {
         let sender = sender.clone();
@@ -177,6 +211,16 @@ pub(super) fn install_window_actions(
         })
     });
     add("new-chat", input(|| Input::ShowNewChat));
+    add("saved-shared-texts", input(|| Input::ShowSavedSharedLinks));
+    let open_link =
+        gtk::gio::SimpleAction::new("open-whatsapp-link", Some(&String::static_variant_type()));
+    let link_sender = sender.clone();
+    open_link.connect_activate(move |_, value| {
+        if let Some(uri) = value.and_then(|value| value.get::<String>()) {
+            link_sender.input(Input::OpenExternalWhatsAppLink(uri));
+        }
+    });
+    window.add_action(&open_link);
     add("unlink", input(|| Input::ConfirmRemoveAccount));
 }
 
@@ -201,7 +245,7 @@ mod tests {
         gtk::init().unwrap();
         adw::init().unwrap();
         let app = adw::Application::builder()
-            .application_id("dev.luminusos.ZapTide.AcceleratorFixture")
+            .application_id("org.luminusos.ZapTide.AcceleratorFixture")
             .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
             .build();
         app.register(gtk::gio::Cancellable::NONE).unwrap();

@@ -15,7 +15,7 @@ ZapTide needs libadwaita 1.10 (GNOME 51). Release binaries build in Fedora 45.
 
 ## Flatpak
 
-`packaging/flatpak/dev.luminusos.ZapTide.yml` builds this checkout and fetches
+`packaging/flatpak/org.luminusos.ZapTide.yml` builds this checkout and fetches
 Cargo dependencies. The bundle manifest beside it packages the Linux release
 binary. Both grant Wayland/X11, GPU, audio, network and keyring access.
 User-selected attachments go through portals; neither manifest grants access
@@ -25,15 +25,15 @@ on Flatpak versions without `XDG_STATE_HOME`.
 Build and install locally with Flatpak Builder (GNOME 51 runtime and SDK):
 
 ```sh
-flatpak-builder --user --install --force-clean --install-deps-from=flathub build-dir packaging/flatpak/dev.luminusos.ZapTide.yml
+flatpak-builder --user --install --force-clean --install-deps-from=flathub build-dir packaging/flatpak/org.luminusos.ZapTide.yml
 ```
 
 For a distributable bundle, export the build to a local repository:
 
 ```sh
 mkdir -p target/flatpak
-flatpak-builder --user --force-clean --install-deps-from=flathub --repo=target/flatpak/repo target/flatpak/build packaging/flatpak/dev.luminusos.ZapTide.yml
-flatpak build-bundle target/flatpak/repo target/flatpak/zaptide-dev.flatpak dev.luminusos.ZapTide
+flatpak-builder --user --force-clean --install-deps-from=flathub --repo=target/flatpak/repo target/flatpak/build packaging/flatpak/org.luminusos.ZapTide.yml
+flatpak build-bundle target/flatpak/repo target/flatpak/zaptide-dev.flatpak org.luminusos.ZapTide
 ```
 
 Generating a pinned offline Flathub checkout needs Python's `aiohttp`,
@@ -41,7 +41,7 @@ Generating a pinned offline Flathub checkout needs Python's `aiohttp`,
 
 ```sh
 packaging/flatpak/flathub.sh vX.Y.Z /path/to/flathub-checkout
-flatpak-builder --user --install --force-clean build-dir /path/to/flathub-checkout/dev.luminusos.ZapTide.yml
+flatpak-builder --user --install --force-clean build-dir /path/to/flathub-checkout/org.luminusos.ZapTide.yml
 ```
 
 Flathub submission is a separate, manual step.
@@ -50,7 +50,7 @@ prohibit AI agents from submitting or writing submission interactions and
 require disclosure of generated material.
 
 The release workflow builds native binaries for both architectures and packages
-them with `dev.luminusos.ZapTide.bundle.yml`. Package hashes go in `checksums.txt`.
+them with `org.luminusos.ZapTide.bundle.yml`. Package hashes go in `checksums.txt`.
 Two reports stay in the workflow artifacts, not the GitHub release:
 
 - `flatpak-release-manifest.json`: tag, source revision, workflow run, bundle
@@ -168,7 +168,7 @@ session portal outside a sandbox, not inside a built Flatpak.
 ### Keyring
 
 Inside Flatpak, oo7 keeps archive keys in
-`~/.var/app/dev.luminusos.ZapTide/data/keyrings/default.keyring`. The Secret
+`~/.var/app/org.luminusos.ZapTide/data/keyrings/default.keyring`. The Secret
 portal stores the per-app secret that encrypts this file in the host keyring.
 Backups and moves need both. Desktops without a Secret portal backend use the
 host Secret Service directly. Outside Flatpak, keys are found in any Secret
@@ -201,13 +201,44 @@ need explicit authorization for commits, pushes, tags and publication.
    commit and push before tagging so the binaries report the right version.
 2. Tag `vX.Y.Z` and push the tag. Wait for every build, package and `checksums.txt`.
    A pushed tag alone does not complete a release.
-3. Replace generated GitHub notes with written release notes after the artifacts
-   are ready. Verify all media links before publishing.
+3. Review the generated GitHub notes after the artifacts are ready. Correct or
+   add user-facing context and verify all media links before publishing.
 
-Before writing notes, read the previous two stable releases and match their
-style: a short plain-language summary, `New` and `Fixed` sections with bold
+The generated notes use the categories in `.github/release.yml`. Before editing
+them, read the previous two stable releases and match their style: a short
+plain-language summary, `New` and `Fixed` sections with bold
 user-facing results, a `Thanks` section and a full-changelog link comparing
 the previous tag. Credit contributors on the relevant item with issue or PR
 numbers, and acknowledge reporters separately. Include screenshots or short
 videos of the main features when useful, using synthetic data only. Describe
 known limitations and do not use em dashes.
+
+### Nightly builds
+
+The Nightly workflow builds six packages for a `main` commit: a Linux
+archive, Flatpak and AppImage for each of x86_64 and aarch64. After all
+six packages pass verification, the serialized `publish` job creates a
+draft prerelease, uploads the packages and `checksums.txt`, verifies
+every asset digest and target commit, promotes the prerelease without
+changing `Latest`, verifies the created tag and removes only the previous
+nightly release and tag. It does not update a Flatpak repository.
+
+Each nightly lists all changes since the stable release marked `Latest`
+on GitHub. The release notes, commit list and `build.json` use that tag
+even when a previous nightly exists.
+
+Repositories with a tag ruleset protecting `refs/tags/v*` need an
+exclusion for the nightly tag pattern
+(`refs/tags/v*-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].[0-9]*`, which
+does not match `-rc.N` tags) so `GITHUB_TOKEN` can create and prune
+nightly tags. If a run fails before promotion, `publish` cleans up its
+draft automatically; rerun all jobs so the artifacts share the same
+attempt number. If a failure happens during or after promotion, inspect
+the `release_id` and `draft` state reported in the log: delete an
+unpromoted draft, or verify the promoted release and remove the previous
+nightly release and its tag before re-running.
+
+Nightlies use the same app ID, data directories and keyring service as
+stable builds of the same format. Back up your profile before testing.
+An older version may not read data written by a newer build. Replace
+nightly AppImages manually: they have no automatic update channel.

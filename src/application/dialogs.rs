@@ -12,12 +12,13 @@ pub(super) enum DialogAction {
     InsertMentionId(String),
     ForwardSelected(Vec<String>),
     SendSticker(std::path::PathBuf),
+    PreviewStickerSound(std::path::PathBuf),
     RemoveSticker(std::path::PathBuf),
     UnstarSticker(std::path::PathBuf),
     ShowStarred(ChatTarget),
     OpenStarred { target: ChatTarget, id: String },
     SetDisappearing(ChatTarget, u32),
-    ShowFullAvatar(String, AvatarPreview),
+    ShowFullAvatar(String, chat_info::AvatarPreview),
 }
 
 pub(super) fn attach_tile(icon: &str, label: &str, tone: &str) -> gtk::Box {
@@ -48,10 +49,10 @@ pub(super) fn show_archive_confirmation(
 ) {
     let dialog = adw::AlertDialog::builder()
         .heading(gettext("Archive Chat?"))
-        .body(format!(
-            "{} moves to your archived chats. You can unarchive it at any time.",
-            chat.name
-        ))
+        .body(
+            gettext("{name} moves to your archived chats. You can unarchive it at any time.")
+                .replace("{name}", &chat.name),
+        )
         .build();
     dialog.add_response("cancel", &gettext("Cancel"));
     dialog.add_response("archive", &gettext("Archive"));
@@ -108,10 +109,10 @@ pub(super) fn show_remove_account_confirmation(
     on_action: &DialogActionCallback,
 ) {
     let dialog = adw::AlertDialog::builder()
-        .heading(format!("Remove {name}?"))
-        .body(
+        .heading(gettext("Remove {name}?").replace("{name}", name))
+        .body(gettext(
             "Messages saved on this computer will be deleted. Your phone keeps them, and you can link this account again later.",
-        )
+        ))
         .build();
     dialog.add_response("cancel", &gettext("Cancel"));
     dialog.add_response("unlink", &gettext("Remove"));
@@ -124,6 +125,25 @@ pub(super) fn show_remove_account_confirmation(
             on_action(DialogAction::UnlinkConfirmed);
         }
     });
+    dialog.present(Some(parent));
+}
+
+pub(super) fn show_status_deletion_confirmation(
+    parent: &adw::ApplicationWindow,
+    on_confirm: impl Fn() + 'static,
+) {
+    let dialog = adw::AlertDialog::builder()
+        .heading(gettext("Delete status?"))
+        .body(gettext(
+            "This status update will be deleted for everyone. This cannot be undone.",
+        ))
+        .body_use_markup(false)
+        .build();
+    dialog.add_response("cancel", &gettext("Cancel"));
+    dialog.add_response("confirm", &gettext("Delete"));
+    dialog.set_close_response("cancel");
+    dialog.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
+    dialog.connect_response(Some("confirm"), move |_, _| on_confirm());
     dialog.present(Some(parent));
 }
 
@@ -405,10 +425,10 @@ pub(super) fn show_new_chat_dialog(
         .css_classes(["boxed-list"])
         .build();
     let placeholder = gtk::Label::builder()
-        .label(if contacts.is_empty() {
-            "Contacts from your phone appear here once they sync."
+        .label(&if contacts.is_empty() {
+            gettext("Contacts from your phone appear here once they sync.")
         } else {
-            "No contacts match this search."
+            gettext("No contacts match this search.")
         })
         .wrap(true)
         .margin_top(18)
@@ -735,7 +755,7 @@ pub(super) fn cached_texture(path: &std::path::Path) -> Option<gtk::gdk::Texture
 }
 
 /// Saved photo for a chat or participant, decoded once per path.
-fn cached_avatar(
+pub(super) fn cached_avatar(
     avatars: &std::collections::HashMap<String, std::path::PathBuf>,
     id: &str,
 ) -> Option<gtk::gdk::Texture> {
@@ -811,10 +831,10 @@ pub(super) fn show_forward_dialog(
         .build();
     list.set_placeholder(Some(
         &gtk::Label::builder()
-            .label(if chats.is_empty() {
-                "No chats to forward to."
+            .label(&if chats.is_empty() {
+                gettext("No chats to forward to.")
             } else {
-                "No chats match this search."
+                gettext("No chats match this search.")
             })
             .wrap(true)
             .margin_top(18)
@@ -863,9 +883,13 @@ pub(super) fn show_forward_dialog(
                 picked.retain(|id| id != &chat.id);
             }
             send.set_label(&match picked.len() {
-                0 => "Forward".to_owned(),
-                1 => "Forward to 1 Chat".to_owned(),
-                count => format!("Forward to {count} Chats"),
+                0 => gettext("Forward"),
+                count => crate::i18n::ngettext(
+                    "Forward to {count} Chat",
+                    "Forward to {count} Chats",
+                    count,
+                )
+                .replace("{count}", &count.to_string()),
             });
             send.set_sensitive(!picked.is_empty());
         });
@@ -900,8 +924,8 @@ pub(super) fn show_forward_dialog(
 
     let header = adw::HeaderBar::builder()
         .title_widget(&adw::WindowTitle::new(
-            "Forward To",
-            &format!("Choose up to {FORWARD_LIMIT} chats"),
+            &gettext("Forward To"),
+            &gettext("Choose up to {limit} chats").replace("{limit}", &FORWARD_LIMIT.to_string()),
         ))
         .build();
     let actions = gtk::Box::builder()
@@ -928,364 +952,17 @@ pub(super) fn show_forward_dialog(
     dialog.present(Some(parent));
 }
 
-thread_local! {
-    /// Small sticker previews by file, so picker rebuilds draw instantly.
-    static STICKER_TEXTURES: std::cell::RefCell<
-        std::collections::HashMap<std::path::PathBuf, gtk::gdk::Texture>,
-    > = std::cell::RefCell::default();
-}
-
-/// Loads a sticker preview into `button` off the main thread, once mapped.
-fn load_sticker_preview(button: &gtk::Button, path: &std::path::Path, size: i32) {
-    let show = move |button: &gtk::Button, texture: Option<&gtk::gdk::Texture>| {
-        let image = match texture {
-            Some(texture) => gtk::Image::from_paintable(Some(texture)),
-            None => gtk::Image::from_icon_name("image-missing-symbolic"),
-        };
-        image.set_pixel_size(size);
-        button.set_child(Some(&image));
-    };
-    if let Some(texture) = STICKER_TEXTURES.with_borrow(|cache| cache.get(path).cloned()) {
-        show(button, Some(&texture));
-        return;
-    }
-    button.set_child(Some(&adw::Spinner::new()));
-    let path = path.to_path_buf();
-    let started = std::cell::Cell::new(false);
-    button.connect_map(move |button| {
-        if started.replace(true) {
-            return;
-        }
-        let path = path.clone();
-        let button = button.downgrade();
-        gtk::glib::spawn_future_local(async move {
-            let source = path.clone();
-            // Decoded to a small RGBA preview; full-size WebP textures made the
-            // picker slow and heavy.
-            let decoded = gtk::gio::spawn_blocking(move || {
-                let bytes = std::fs::read(&source).ok()?;
-                if bytes.starts_with(b"PK\x03\x04") {
-                    return crate::native_media_widgets::decode_lottie_preview(&bytes);
-                }
-                let image = image::load_from_memory(&bytes)
-                    .ok()?
-                    .thumbnail(144, 144)
-                    .to_rgba8();
-                Some((image.width(), image.height(), image.into_raw()))
-            })
-            .await
-            .ok()
-            .flatten();
-            let texture = decoded.map(|(width, height, rgba)| {
-                gtk::gdk::MemoryTexture::new(
-                    width as i32,
-                    height as i32,
-                    gtk::gdk::MemoryFormat::R8g8b8a8,
-                    &gtk::glib::Bytes::from_owned(rgba),
-                    width as usize * 4,
-                )
-                .upcast::<gtk::gdk::Texture>()
-            });
-            if let Some(texture) = &texture {
-                STICKER_TEXTURES.with_borrow_mut(|cache| {
-                    if cache.len() >= 500 {
-                        cache.clear();
-                    }
-                    cache.insert(path, texture.clone());
-                });
-            }
-            if let Some(button) = button.upgrade() {
-                show(&button, texture.as_ref());
-            }
-        });
-    });
-}
-
-/// Plays an animated sticker while the pointer is over its picker button,
-/// and puts the still preview back when it leaves.
-fn animate_sticker_on_hover(button: &gtk::Button, path: &std::path::Path) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let hovering = std::sync::Arc::new(AtomicBool::new(false));
-    // Known after the first decode; still stickers are not decoded again.
-    let still = std::rc::Rc::new(std::cell::Cell::new(false));
-    let playing: std::rc::Rc<
-        std::cell::RefCell<
-            Option<(
-                crate::native_media_widgets::StickerAnimation,
-                gtk::gdk::Paintable,
-            )>,
-        >,
-    > = Default::default();
-    let hover = gtk::EventControllerMotion::new();
-    {
-        let (hovering, playing, path) = (hovering.clone(), playing.clone(), path.to_path_buf());
-        let button = button.downgrade();
-        hover.connect_enter(move |_, _, _| {
-            if still.get() || hovering.swap(true, Ordering::AcqRel) {
-                return;
-            }
-            let (hovering, playing, still, path) = (
-                hovering.clone(),
-                playing.clone(),
-                still.clone(),
-                path.clone(),
-            );
-            let button = button.clone();
-            gtk::glib::spawn_future_local(async move {
-                let current = hovering.clone();
-                let frames = gtk::gio::spawn_blocking(move || {
-                    crate::native_media_widgets::decode_sticker_file(&path, || {
-                        current.load(Ordering::Acquire)
-                    })
-                })
-                .await
-                .ok()
-                .flatten();
-                // Undecodable while still pointed at, not cancelled: treat as still.
-                let Some(frames) = frames else {
-                    still.set(hovering.load(Ordering::Acquire));
-                    return;
-                };
-                if frames.len() < 2 {
-                    still.set(true);
-                    return;
-                }
-                let Some(image) = button
-                    .upgrade()
-                    .and_then(|button| button.child())
-                    .and_downcast::<gtk::Image>()
-                else {
-                    return;
-                };
-                // A quick leave and return starts a second decode; the first
-                // to finish plays.
-                if !hovering.load(Ordering::Acquire) || playing.borrow().is_some() {
-                    return;
-                }
-                let Some(preview) = image.paintable() else {
-                    return;
-                };
-                let animation = crate::native_media_widgets::StickerAnimation::new(&image, frames);
-                animation.play(None);
-                *playing.borrow_mut() = Some((animation, preview));
-            });
-        });
-    }
-    // Closing the picker under the pointer sends no leave; stop there too.
-    let rest = std::rc::Rc::new(move |button: &gtk::Button| {
-        hovering.store(false, Ordering::Release);
-        if let Some((animation, preview)) = playing.borrow_mut().take() {
-            animation.stop();
-            if let Some(image) = button.child().and_downcast::<gtk::Image>() {
-                image.set_paintable(Some(&preview));
-            }
-        }
-    });
-    {
-        let rest = rest.clone();
-        hover.connect_leave(move |controller| {
-            if let Some(button) = controller.widget().and_downcast::<gtk::Button>() {
-                rest(&button);
-            }
-        });
-    }
-    button.connect_unmap(move |button| rest(button));
-    button.add_controller(hover);
-}
-
-/// Right-click or long-press menu on a picker sticker that can be removed.
-fn attach_sticker_menu(
-    button: &gtk::Button,
-    label: String,
-    path: std::path::PathBuf,
-    action: fn(std::path::PathBuf) -> DialogAction,
-    on_action: &DialogActionCallback,
-) {
-    let show = {
-        let on_action = on_action.clone();
-        std::rc::Rc::new(move |button: &gtk::Button| {
-            let popover = gtk::Popover::new();
-            let item = gtk::Button::builder()
-                .label(&label)
-                .css_classes(["flat"])
-                .build();
-            popover.set_child(Some(&item));
-            popover.set_parent(button);
-            {
-                let popover = popover.downgrade();
-                let path = path.clone();
-                let on_action = on_action.clone();
-                item.connect_clicked(move |_| {
-                    if let Some(popover) = popover.upgrade() {
-                        popover.popdown();
-                    }
-                    on_action(action(path.clone()));
-                });
-            }
-            popover.connect_closed(|popover| {
-                let popover = popover.clone();
-                gtk::glib::idle_add_local_once(move || popover.unparent());
-            });
-            popover.popup();
-        })
-    };
-    let click = gtk::GestureClick::builder()
-        .button(gtk::gdk::BUTTON_SECONDARY)
-        .build();
-    {
-        let show = show.clone();
-        click.connect_pressed(move |gesture, _, _, _| {
-            if let Some(button) = gesture.widget().and_downcast::<gtk::Button>() {
-                show(&button);
-            }
-        });
-    }
-    button.add_controller(click);
-    let press = gtk::GestureLongPress::new();
-    press.connect_pressed(move |gesture, _, _| {
-        if let Some(button) = gesture.widget().and_downcast::<gtk::Button>() {
-            show(&button);
-        }
-    });
-    button.add_controller(press);
-}
-
-/// Shows every sticker, with a switch at the bottom to the starred ones.
-/// `recent` lists each distinct sticker, `favorites` the starred subset.
-/// Stickers copied into `saved_dir` or starred can be removed from the menu.
-pub(super) fn sticker_picker_content(
-    recent: &[std::path::PathBuf],
-    favorites: &[std::path::PathBuf],
-    saved_dir: &std::path::Path,
-    page: &str,
-    on_action: &DialogActionCallback,
-) -> (gtk::Box, gtk::Stack) {
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    content.set_size_request(380, 440);
-    let stack = gtk::Stack::builder()
-        .vexpand(true)
-        .transition_type(gtk::StackTransitionType::Crossfade)
-        .build();
-    let all = recent
-        .iter()
-        .chain(favorites)
-        .cloned()
-        .fold(Vec::new(), |mut paths, path| {
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
-            paths
-        });
-    let build_page = |stickers: &[std::path::PathBuf], title: String, text: String| {
-        if stickers.is_empty() {
-            let empty = adw::StatusPage::builder()
-                .icon_name("emoji-nature-symbolic")
-                .title(title)
-                .description(text)
-                .vexpand(true)
-                .build();
-            empty.add_css_class("compact");
-            return empty.upcast::<gtk::Widget>();
-        }
-        let grid = gtk::FlowBox::builder()
-            .css_classes(["zaptide-sticker-grid"])
-            .selection_mode(gtk::SelectionMode::None)
-            .homogeneous(true)
-            .min_children_per_line(4)
-            .max_children_per_line(4)
-            .column_spacing(4)
-            .row_spacing(4)
-            .margin_start(8)
-            .margin_end(8)
-            .margin_top(8)
-            .margin_bottom(8)
-            .valign(gtk::Align::Start)
-            .build();
-        for (index, path) in stickers.iter().enumerate() {
-            let accessible_name = format!("Sticker {}", index + 1);
-            let button = gtk::Button::builder()
-                .css_classes(["flat", "zaptide-sticker"])
-                .tooltip_text(&accessible_name)
-                .build();
-            button.update_property(&[gtk::accessible::Property::Label(&accessible_name)]);
-            load_sticker_preview(&button, path, 72);
-            animate_sticker_on_hover(&button, path);
-            if path.starts_with(saved_dir) {
-                attach_sticker_menu(
-                    &button,
-                    gettext("Remove"),
-                    path.clone(),
-                    DialogAction::RemoveSticker,
-                    on_action,
-                );
-            } else if favorites.contains(path) {
-                attach_sticker_menu(
-                    &button,
-                    gettext("Unstar"),
-                    path.clone(),
-                    DialogAction::UnstarSticker,
-                    on_action,
-                );
-            }
-            let path = path.clone();
-            let on_action = on_action.clone();
-            button.connect_clicked(move |_| on_action(DialogAction::SendSticker(path.clone())));
-            let tile = gtk::FlowBoxChild::builder()
-                .focusable(false)
-                .child(&button)
-                .build();
-            grid.append(&tile);
-        }
-        gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .child(&grid)
-            .build()
-            .upcast::<gtk::Widget>()
-    };
-    let folder = gtk::glib::markup_escape_text(&saved_dir.display().to_string());
-    let all_text = format!(
-        "{}\n\n{}\n{}",
-        gettext("Your recently used stickers appear here."),
-        gettext("To add your own, copy .webp files into:"),
-        folder
-    );
-    stack.add_titled(
-        &build_page(&all, gettext("No Stickers Yet"), all_text),
-        Some("all"),
-        &gettext("All"),
-    );
-    stack.add_titled(
-        &build_page(
-            favorites,
-            gettext("No Starred Stickers"),
-            gettext("Star a sticker in a chat to keep it here."),
-        ),
-        Some("starred"),
-        &gettext("Starred"),
-    );
-    stack.set_visible_child_name(if page == "starred" { "starred" } else { "all" });
-    let switcher = gtk::StackSwitcher::builder()
-        .stack(&stack)
-        .halign(gtk::Align::Center)
-        .margin_top(6)
-        .margin_bottom(6)
-        .build();
-    content.append(&stack);
-    content.append(&switcher);
-    (content, stack)
-}
-
 pub(super) fn forward_search_key(chat: &crate::model::Chat) -> String {
     format!("{} {}", chat.name, chat.phone().unwrap_or_default()).to_lowercase()
 }
 
 pub(super) fn forward_chat_detail(chat: &crate::model::Chat) -> String {
     if chat.is_group() {
-        format!("Group · {} participants", chat.participants.len())
+        group_detail(chat.participants.len())
     } else {
         chat.phone()
             .map(crate::util::phone)
-            .unwrap_or_else(|| "Direct chat".into())
+            .unwrap_or_else(|| gettext("Direct chat"))
     }
 }
 
@@ -1306,486 +983,6 @@ pub(super) fn timer_picker_position(chat: &crate::model::Chat, timer: u32) -> Op
         })
         .flatten()
         .map(|position| position as u32)
-}
-
-#[derive(Clone)]
-pub struct AvatarPreview {
-    popover: gtk::glib::SendWeakRef<gtk::Popover>,
-    viewport: gtk::glib::SendWeakRef<gtk::ScrolledWindow>,
-    picture: gtk::glib::SendWeakRef<gtk::Picture>,
-    spinner: gtk::glib::SendWeakRef<gtk::Spinner>,
-    status: gtk::glib::SendWeakRef<gtk::Label>,
-    token: crate::native_media::DecodeToken,
-    ticket: crate::native_media::DecodeTicket,
-}
-
-impl std::fmt::Debug for AvatarPreview {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AvatarPreview").finish_non_exhaustive()
-    }
-}
-
-impl AvatarPreview {
-    fn mapped_popover(&self) -> Option<gtk::Popover> {
-        self.popover
-            .upgrade()
-            .filter(|popover| self.ticket.is_current() && popover.is_mapped())
-    }
-
-    pub(super) fn belongs_to(&self, dialog: &adw::Dialog) -> bool {
-        self.mapped_popover()
-            .and_then(|popover| popover.ancestor(adw::Dialog::static_type()))
-            .as_ref()
-            == Some(dialog.upcast_ref())
-    }
-
-    pub(super) fn cancel(&self) {
-        self.token.cancel();
-        if let Some(popover) = self.popover.upgrade() {
-            popover.popdown();
-        }
-    }
-
-    pub(super) fn finish(&self, path: Option<std::path::PathBuf>) {
-        if let Some(path) = path {
-            let preview = self.clone();
-            crate::native_media_widgets::decode_avatar_async(
-                path,
-                self.ticket.clone(),
-                move |texture| preview.present_result(texture.as_ref()),
-            );
-        } else {
-            self.present_result(None);
-        }
-    }
-
-    fn present_result(&self, texture: Option<&gtk::gdk::Texture>) {
-        let Some(popover) = self.mapped_popover() else {
-            return;
-        };
-        let has_image = self.picture.upgrade().is_some_and(|picture| {
-            if let Some(texture) = texture {
-                picture.set_paintable(Some(texture));
-            }
-            picture.paintable().is_some()
-        });
-        if let Some(viewport) = self.viewport.upgrade() {
-            size_avatar_preview(&popover, &viewport);
-            viewport.set_visible(has_image);
-        }
-        if let Some(spinner) = self.spinner.upgrade() {
-            spinner.stop();
-            spinner.set_visible(false);
-        }
-        if let Some(status) = self.status.upgrade() {
-            if texture.is_some() {
-                status.set_visible(false);
-            } else {
-                status.set_label(&if has_image {
-                    gettext("Showing smaller picture")
-                } else {
-                    gettext("No profile picture")
-                });
-                status.set_visible(true);
-            }
-        }
-    }
-}
-
-fn size_avatar_preview(popover: &gtk::Popover, viewport: &gtk::ScrolledWindow) {
-    let Some(info) = popover
-        .ancestor(adw::ToolbarView::static_type())
-        .and_downcast::<adw::ToolbarView>()
-    else {
-        return;
-    };
-    // Reserve space for the popover's arrow, padding, Close button and feedback.
-    let width = (info.width() - 80).clamp(1, 240);
-    let height = (info.height() - 160).clamp(1, 240);
-    viewport.set_size_request(width, height);
-}
-
-fn avatar_preview_button(
-    avatar: &adw::Avatar,
-    fallback: Option<gtk::gdk::Texture>,
-    id: String,
-    on_action: DialogActionCallback,
-) -> (gtk::MenuButton, crate::native_media::DecodeToken) {
-    let label = gettext("View larger picture");
-    let button = gtk::MenuButton::builder()
-        .halign(gtk::Align::Center)
-        .tooltip_text(&label)
-        .css_classes(["flat", "circular"])
-        .build();
-    button.set_child(Some(avatar));
-    button.update_property(&[gtk::accessible::Property::Label(&label)]);
-    let popover = gtk::Popover::builder()
-        .autohide(true)
-        .position(gtk::PositionType::Bottom)
-        .build();
-    let content = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(6)
-        .margin_top(6)
-        .margin_bottom(6)
-        .margin_start(6)
-        .margin_end(6)
-        .build();
-    let picture = gtk::Picture::builder()
-        .alternative_text(gettext("Profile picture"))
-        .can_shrink(true)
-        .content_fit(gtk::ContentFit::Contain)
-        .build();
-    // A size request alone is only a minimum; the viewport drops the texture's natural size.
-    let viewport = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .vscrollbar_policy(gtk::PolicyType::Never)
-        .focusable(false)
-        .propagate_natural_width(false)
-        .propagate_natural_height(false)
-        .child(&picture)
-        .build();
-    let spinner = gtk::Spinner::builder().halign(gtk::Align::Center).build();
-    let status = gtk::Label::builder().wrap(true).build();
-    let close = gtk::Button::builder()
-        .label(gettext("Close"))
-        .halign(gtk::Align::Center)
-        .build();
-    let close_popover = popover.downgrade();
-    let avatar_button = button.downgrade();
-    close.connect_clicked(move |_| {
-        if let Some(popover) = close_popover.upgrade() {
-            popover.popdown();
-        }
-        if let Some(button) = avatar_button.upgrade() {
-            button.grab_focus();
-        }
-    });
-    content.append(&viewport);
-    content.append(&spinner);
-    content.append(&status);
-    content.append(&close);
-    popover.set_child(Some(&content));
-    button.set_popover(Some(&popover));
-
-    let owner_token = crate::native_media::DecodeToken::default();
-    let token = owner_token.clone();
-    let cancel = owner_token.clone();
-    popover.connect_unmap(move |_| cancel.cancel());
-    let (viewport, picture, spinner, status) = (
-        viewport.downgrade(),
-        picture.downgrade(),
-        spinner.downgrade(),
-        status.downgrade(),
-    );
-    popover.connect_map(move |popover| {
-        let (Some(frame), Some(image), Some(progress), Some(feedback)) = (
-            viewport.upgrade(),
-            picture.upgrade(),
-            spinner.upgrade(),
-            status.upgrade(),
-        ) else {
-            return;
-        };
-        image.set_paintable(fallback.as_ref());
-        size_avatar_preview(popover, &frame);
-        frame.set_visible(fallback.is_some());
-        progress.set_visible(true);
-        progress.start();
-        feedback.set_label(&gettext("Loading profile picture…"));
-        feedback.set_visible(true);
-        on_action(DialogAction::ShowFullAvatar(
-            id.clone(),
-            AvatarPreview {
-                popover: popover.downgrade().into(),
-                viewport: viewport.clone().into(),
-                picture: picture.clone().into(),
-                spinner: spinner.clone().into(),
-                status: status.clone().into(),
-                ticket: token.issue(),
-                token: token.clone(),
-            },
-        ));
-    });
-    (button, owner_token)
-}
-
-/// Contact or group details: photo, name, number, and group members.
-pub(super) fn show_chat_info_dialog(
-    parent: &adw::ApplicationWindow,
-    chat: (crate::account::AccountId, &crate::model::Chat),
-    contacts: &std::collections::HashMap<String, crate::model::Contact>,
-    avatar: Option<&std::path::Path>,
-    presence: Option<(bool, Option<i64>)>,
-    directory: (
-        &[std::rc::Rc<crate::model::Chat>],
-        &std::collections::HashMap<String, std::path::PathBuf>,
-    ),
-    on_action: &DialogActionCallback,
-) -> Option<(String, adw::ActionRow)> {
-    let (account, chat) = chat;
-    let target = ChatTarget::new(account, &chat.id);
-    let (chats, avatars) = directory;
-    let name_of = |id: &str| {
-        sender_label(
-            contacts
-                .get(id)
-                .and_then(crate::model::Contact::display_name),
-            id,
-        )
-    };
-    let page = adw::PreferencesPage::new();
-
-    let header = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(6)
-        .build();
-    let picture = adw::Avatar::new(96, Some(&chat.name), true);
-    let image = avatar.and_then(crate::native_media_widgets::avatar_texture);
-    picture.set_custom_image(image.as_ref());
-    let (preview, preview_token) =
-        avatar_preview_button(&picture, image, chat.id.clone(), on_action.clone());
-    preview.set_margin_bottom(6);
-    header.append(&preview);
-    header.append(
-        &gtk::Label::builder()
-            .label(&chat.name)
-            .wrap(true)
-            .justify(gtk::Justification::Center)
-            .css_classes(["title-2"])
-            .build(),
-    );
-    let detail = if chat.is_group() {
-        format!("Group · {} participants", chat.participants.len())
-    } else {
-        chat.phone()
-            .map(crate::util::phone)
-            .unwrap_or_else(|| "Phone number unavailable".into())
-    };
-    header.append(
-        &gtk::Label::builder()
-            .label(&detail)
-            .css_classes(["dim-label"])
-            .build(),
-    );
-    let group = adw::PreferencesGroup::new();
-    group.add(&header);
-    page.add(&group);
-
-    let group = adw::PreferencesGroup::new();
-    if let Some(phone) = chat.phone() {
-        let phone = crate::util::phone(phone);
-        let row = adw::ActionRow::builder()
-            .title(gettext("Phone"))
-            .use_markup(false)
-            .subtitle(&phone)
-            .subtitle_selectable(true)
-            .css_classes(["property"])
-            .build();
-        let copy = gtk::Button::builder()
-            .icon_name("edit-copy-symbolic")
-            .tooltip_text(gettext("Copy phone number"))
-            .valign(gtk::Align::Center)
-            .css_classes(["flat"])
-            .build();
-        copy.connect_clicked(move |button| {
-            crate::native_portals::NativePortals::write_clipboard_text(&button.clipboard(), &phone);
-            button.set_icon_name("object-select-symbolic");
-        });
-        row.add_suffix(&copy);
-        group.add(&row);
-    }
-    let contact = contacts.get(&chat.id);
-    let property = |title: &str, value: &str| {
-        let row = adw::ActionRow::builder()
-            .title(title)
-            .use_markup(false)
-            .subtitle_selectable(true)
-            .css_classes(["property"])
-            .build();
-        // Set after `use-markup` is off: names such as "DNC&G" are not markup.
-        row.set_subtitle(value);
-        row
-    };
-    if let Some(saved) = contact
-        .and_then(|contact| contact.full_name.as_deref())
-        .filter(|saved| !saved.is_empty())
-    {
-        group.add(&property("Saved as", saved));
-    }
-    if let Some(push) = contact
-        .and_then(|contact| contact.push_name.as_deref())
-        .filter(|push| !push.is_empty())
-    {
-        group.add(&property("Name on WhatsApp", &format!("~{push}")));
-    }
-    let about = property("About", "");
-    about.set_visible(false);
-    if chat.phone().is_some() {
-        group.add(&about);
-    }
-    match presence {
-        Some((true, _)) => group.add(&property("Status", "Online")),
-        Some((false, Some(at))) => {
-            group.add(&property("Last seen", &crate::util::moment_stamp(at)))
-        }
-        _ => {}
-    }
-    if chat.phone().is_some() {
-        page.add(&group);
-    }
-
-    let settings = adw::PreferencesGroup::new();
-    let now = crate::util::now();
-    settings.add(&property(
-        "Notifications",
-        match chat.muted_until {
-            Some(until) if until > now && !crate::util::moment_stamp(until).is_empty() => {
-                format!("Muted until {}", crate::util::moment_stamp(until))
-            }
-            _ if chat.muted(now) => "Muted".to_owned(),
-            _ => "On".to_owned(),
-        }
-        .as_str(),
-    ));
-    let timer = chat.ephemeral_expiration.unwrap_or(0);
-    match timer_picker_position(chat, timer) {
-        Some(position) => {
-            // Direct chats may always change it; a group only for its admins.
-            let labels: Vec<String> = crate::model::TIMER_CHOICES
-                .iter()
-                .map(|seconds| crate::model::timer_label(*seconds))
-                .collect();
-            let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
-            let row = adw::ComboRow::builder()
-                .title(gettext("Disappearing messages"))
-                .subtitle(gettext(
-                    "New messages in this chat disappear after this time",
-                ))
-                .model(&gtk::StringList::new(&labels))
-                .selected(position)
-                .build();
-            let on_action = on_action.clone();
-            let target = target.clone();
-            row.connect_selected_notify(move |row| {
-                if let Some(seconds) = crate::model::TIMER_CHOICES.get(row.selected() as usize) {
-                    on_action(DialogAction::SetDisappearing(target.clone(), *seconds));
-                }
-            });
-            settings.add(&row);
-        }
-        None if timer > 0 => {
-            settings.add(&property(
-                &gettext("Disappearing messages"),
-                &crate::model::timer_label(timer),
-            ));
-        }
-        None => {}
-    }
-    let flags: Vec<&str> = [(chat.pinned, "Pinned"), (chat.archived, "Archived")]
-        .into_iter()
-        .filter_map(|(on, label)| on.then_some(label))
-        .collect();
-    if !flags.is_empty() {
-        settings.add(&property("Chat", &flags.join(" · ")));
-    }
-    page.add(&settings);
-
-    let starred_group = adw::PreferencesGroup::new();
-    let starred = adw::ActionRow::builder()
-        .title(gettext("Starred Messages"))
-        .activatable(true)
-        .build();
-    starred.add_prefix(&gtk::Image::from_icon_name("starred-symbolic"));
-    starred.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
-    let on_action = on_action.clone();
-    starred.connect_activated(move |row| {
-        if let Some(dialog) = row
-            .ancestor(adw::Dialog::static_type())
-            .and_downcast::<adw::Dialog>()
-        {
-            dialog.close();
-        }
-        on_action(DialogAction::ShowStarred(target.clone()));
-    });
-    starred_group.add(&starred);
-    page.add(&starred_group);
-
-    if !chat.is_group() {
-        let mut shared: Vec<&crate::model::Chat> = chats
-            .iter()
-            .map(std::rc::Rc::as_ref)
-            .filter(|other| other.is_group() && other.participants.contains(&chat.id))
-            .collect();
-        if !shared.is_empty() {
-            shared.sort_by_cached_key(|other| other.name.to_lowercase());
-            let group = adw::PreferencesGroup::builder()
-                .title(format!("Groups in common ({})", shared.len()))
-                .build();
-            for other in shared {
-                let row = adw::ActionRow::builder()
-                    .title(&other.name)
-                    .use_markup(false)
-                    .title_lines(1)
-                    .build();
-                row.set_subtitle(&format!("{} participants", other.participants.len()));
-                let photo = adw::Avatar::new(32, Some(&other.name), true);
-                photo.set_custom_image(cached_avatar(avatars, &other.id).as_ref());
-                row.add_prefix(&photo);
-                group.add(&row);
-            }
-            page.add(&group);
-        }
-    }
-
-    if chat.is_group() && !chat.participants.is_empty() {
-        let group = adw::PreferencesGroup::builder()
-            .title(gettext("Participants"))
-            .build();
-        let mut members: Vec<_> = chat
-            .participants
-            .iter()
-            .map(|id| (name_of(id), id))
-            .collect();
-        members.sort_by_cached_key(|(name, _)| name.to_lowercase());
-        for (name, id) in members {
-            let row = adw::ActionRow::builder()
-                .title(&name)
-                .use_markup(false)
-                .build();
-            if let Some(phone) = crate::model::phone_of(id).map(crate::util::phone)
-                && phone != name
-            {
-                row.set_subtitle(&phone);
-            }
-            row.add_prefix(&adw::Avatar::new(32, Some(&name), true));
-            group.add(&row);
-        }
-        page.add(&group);
-    }
-
-    let view = adw::ToolbarView::new();
-    view.add_top_bar(&adw::HeaderBar::new());
-    view.set_content(Some(&page));
-    let dialog = adw::Dialog::builder()
-        .title(if chat.is_group() {
-            "Group Info"
-        } else {
-            "Contact Info"
-        })
-        .content_width(400)
-        .content_height(if chat.is_group() { 600 } else { 560 })
-        .child(&view)
-        .build();
-    let preview = preview.downgrade();
-    dialog.connect_closed(move |_| {
-        preview_token.cancel();
-        if let Some(preview) = preview.upgrade() {
-            preview.popdown();
-        }
-    });
-    dialog.present(Some(parent));
-    chat.phone().map(|_| (chat.id.clone(), about))
 }
 
 /// One row of the starred messages list.
@@ -1931,60 +1128,13 @@ mod contact_dialog_tests {
         }
     }
 
-    fn press_key(keysym: u32) {
-        let status = std::process::Command::new("python3")
-            .args(["-c", r#"
-import ctypes as c
-import sys
-x = c.CDLL('libX11.so.6')
-xt = c.CDLL('libXtst.so.6')
-D, W = c.c_void_p, c.c_ulong
-x.XOpenDisplay.argtypes = [c.c_char_p]
-x.XOpenDisplay.restype = D
-x.XDefaultRootWindow.argtypes = [D]
-x.XDefaultRootWindow.restype = W
-x.XQueryTree.argtypes = [D, W, c.POINTER(W), c.POINTER(W), c.POINTER(c.POINTER(W)), c.POINTER(c.c_uint)]
-x.XFetchName.argtypes = [D, W, c.POINTER(c.c_char_p)]
-x.XFree.argtypes = [c.c_void_p]
-x.XSetInputFocus.argtypes = [D, W, c.c_int, W]
-x.XKeysymToKeycode.argtypes = [D, W]
-x.XKeysymToKeycode.restype = c.c_uint
-xt.XTestFakeKeyEvent.argtypes = [D, c.c_uint, c.c_int, W]
-x.XSync.argtypes = [D, c.c_int]
-x.XCloseDisplay.argtypes = [D]
-d = x.XOpenDisplay(None)
-assert d
-root = x.XDefaultRootWindow(d)
-r, parent, children, count = W(), W(), c.POINTER(W)(), c.c_uint()
-assert x.XQueryTree(d, root, c.byref(r), c.byref(parent), c.byref(children), c.byref(count))
-found = None
-names = []
-for child in children[:count.value]:
-    name = c.c_char_p()
-    if x.XFetchName(d, child, c.byref(name)):
-        names.append(name.value)
-        if name.value in (b'ZapTide contact keyboard fixture', b'New contact'):
-            found = child
-        x.XFree(name)
-x.XFree(children)
-assert found is not None, names
-x.XSetInputFocus(d, found, 2, 0)
-key = x.XKeysymToKeycode(d, int(sys.argv[1]))
-assert key
-assert xt.XTestFakeKeyEvent(d, key, 1, 0)
-assert xt.XTestFakeKeyEvent(d, key, 0, 0)
-x.XSync(d, 0)
-x.XCloseDisplay(d)
-"#])
-            .arg(keysym.to_string())
-            .status()
-            .unwrap();
-        assert!(status.success());
+    fn press_key(key: &str) {
+        crate::wayland_input(&[key]);
         settle();
     }
 
     #[test]
-    #[ignore = "needs private Xvfb, Python, X11 and XTest"]
+    #[ignore = "requires a private Wayland test session"]
     fn new_contact_escape_cancels_and_return_submits_only_valid_numbers() {
         adw::init().unwrap();
         let parent = adw::ApplicationWindow::builder()
@@ -2004,7 +1154,7 @@ x.XCloseDisplay(d)
         let dialog = new_contact_dialog(&parent, &action, Some(brazil));
         dialog.present(Some(&parent));
         settle();
-        press_key(0xff0d);
+        press_key("Return");
         assert!(submissions.borrow().is_empty());
         let content = dialog
             .child()
@@ -2023,7 +1173,7 @@ x.XCloseDisplay(d)
             .downcast::<adw::EntryRow>()
             .unwrap();
         phone.set_text("(11) 96123-4567");
-        press_key(0xff0d);
+        press_key("Return");
         assert_eq!(&*submissions.borrow(), &["5511961234567"]);
 
         let dialog = new_contact_dialog(&parent, &action, Some(brazil));
@@ -2032,7 +1182,7 @@ x.XCloseDisplay(d)
         dialog.connect_closed(move |_| observed_closed.set(true));
         dialog.present(Some(&parent));
         settle();
-        press_key(0xff1b);
+        press_key("Escape");
         assert!(closed.get());
         assert_eq!(submissions.borrow().len(), 1);
         parent.destroy();
@@ -2163,158 +1313,5 @@ x.XCloseDisplay(d)
         parent.destroy();
         drop(parent);
         assert!(weak_child.upgrade().is_none());
-    }
-}
-
-#[cfg(test)]
-mod sticker_menu_tests {
-    use super::*;
-
-    #[test]
-    #[ignore = "needs a display"]
-    fn sticker_picker_has_one_interactive_target_per_tile() {
-        adw::init().unwrap();
-        let provider = gtk::CssProvider::new();
-        provider.load_from_string(include_str!("../../data/style.css"));
-        gtk::style_context_add_provider_for_display(
-            &gtk::gdk::Display::default().unwrap(),
-            &provider,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("synthetic.webp");
-        let actions = std::rc::Rc::new(std::cell::Cell::new(0));
-        let observed = actions.clone();
-        let callback: DialogActionCallback = std::rc::Rc::new(move |action| {
-            if matches!(action, DialogAction::SendSticker(_)) {
-                observed.set(observed.get() + 1);
-            }
-        });
-        let (content, stack) = sticker_picker_content(&[path], &[], dir.path(), "all", &callback);
-        let window = gtk::Window::builder().child(&content).build();
-        window.present();
-        let scroller = stack
-            .child_by_name("all")
-            .unwrap()
-            .downcast::<gtk::ScrolledWindow>()
-            .unwrap();
-        let viewport = scroller
-            .child()
-            .unwrap()
-            .downcast::<gtk::Viewport>()
-            .unwrap();
-        let grid = viewport
-            .child()
-            .unwrap()
-            .downcast::<gtk::FlowBox>()
-            .unwrap();
-        let tile = grid.child_at_index(0).unwrap();
-        let button = tile.child().unwrap().downcast::<gtk::Button>().unwrap();
-        assert!(
-            !tile.is_focusable(),
-            "only the sticker button should take focus"
-        );
-        assert!(button.is_focusable());
-        let context = gtk::glib::MainContext::default();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while tile.width() == 0 && std::time::Instant::now() < deadline {
-            context.iteration(false);
-        }
-        assert!(tile.width() > 0);
-        let bounds = button.compute_bounds(&tile).unwrap();
-        assert_eq!(
-            tile.width() as f32,
-            bounds.width(),
-            "no second hover area outside the button"
-        );
-        assert_eq!(tile.height() as f32, bounds.height());
-        assert_eq!(bounds.x(), 0.0);
-        assert_eq!(bounds.y(), 0.0);
-        button.emit_clicked();
-        assert_eq!(actions.get(), 1);
-        window.destroy();
-    }
-
-    #[test]
-    #[ignore = "needs a display"]
-    fn lottie_picker_preview_displays_a_texture() {
-        use std::io::Write;
-        gtk::init().unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sticker.webp");
-        let mut archive = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
-        archive
-            .start_file("animation.json", zip::write::SimpleFileOptions::default())
-            .unwrap();
-        archive.write_all(br#"{"v":"5.7.6","fr":10,"ip":0,"op":3,"w":64,"h":64,"layers":[{"ty":4,"ind":1,"ip":0,"op":3,"shapes":[{"ty":"rc","p":{"a":0,"k":[32,32]},"s":{"a":0,"k":[30,30]},"r":{"a":0,"k":0}},{"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}}]}]}"#).unwrap();
-        archive.finish().unwrap();
-        let window = gtk::Window::new();
-        let button = gtk::Button::new();
-        load_sticker_preview(&button, &path, 72);
-        window.set_child(Some(&button));
-        window.present();
-        let context = gtk::glib::MainContext::default();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while button
-            .child()
-            .is_some_and(|child| child.is::<adw::Spinner>())
-            && std::time::Instant::now() < deadline
-        {
-            while context.pending() {
-                context.iteration(false);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        let image = button.child().unwrap().downcast::<gtk::Image>().unwrap();
-        assert!(
-            image
-                .paintable()
-                .is_some_and(|paintable| paintable.is::<gtk::gdk::Texture>())
-        );
-        window.destroy();
-    }
-
-    #[test]
-    #[ignore = "needs a display"]
-    fn closing_sticker_menu_releases_popover() {
-        gtk::init().unwrap();
-        let window = gtk::Window::new();
-        let button = gtk::Button::new();
-        window.set_child(Some(&button));
-        window.present();
-        let callback: DialogActionCallback = std::rc::Rc::new(|_| {});
-        attach_sticker_menu(
-            &button,
-            "Remove".into(),
-            "/synthetic/sticker.webp".into(),
-            DialogAction::RemoveSticker,
-            &callback,
-        );
-        let controllers = button.observe_controllers();
-        for index in 0..controllers.n_items() {
-            if let Ok(gesture) = controllers
-                .item(index)
-                .unwrap()
-                .downcast::<gtk::GestureClick>()
-                && gesture.button() == gtk::gdk::BUTTON_SECONDARY
-            {
-                gesture.emit_by_name::<()>("pressed", &[&1i32, &0.0f64, &0.0f64]);
-            }
-        }
-        let popover = button
-            .last_child()
-            .unwrap()
-            .downcast::<gtk::Popover>()
-            .unwrap();
-        let weak = popover.downgrade();
-        popover.popdown();
-        let context = gtk::glib::MainContext::default();
-        while context.pending() {
-            context.iteration(false);
-        }
-        assert!(popover.parent().is_none());
-        drop(popover);
-        assert!(weak.upgrade().is_none(), "closed menu must be released");
-        window.destroy();
     }
 }

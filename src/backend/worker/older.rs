@@ -1,6 +1,81 @@
 use super::*;
 
 impl Worker {
+    pub(super) fn index_hd_image(
+        &self,
+        chat: &str,
+        id: &str,
+        raw: &[u8],
+    ) -> rusqlite::Result<bool> {
+        let parent = wa::Message::decode_from_slice(raw)
+            .ok()
+            .and_then(|message| {
+                let key = protocol::hd_image_parent(&message)?;
+                if key
+                    .remote_jid
+                    .as_deref()
+                    .filter(|jid| !jid.is_empty())
+                    .is_some_and(|jid| self.canonical_str(jid) != chat)
+                {
+                    return None;
+                }
+                key.id
+                    .as_ref()
+                    .filter(|parent| parent.as_str() != id)
+                    .cloned()
+            });
+        self.archive
+            .set_hd_image_parent(chat, id, raw, parent.as_deref())
+    }
+
+    /// Shows a downloaded HD file in place of the standard one and tells the
+    /// transcript the copy exists. The standard file stays in the archive.
+    pub(super) fn polish_hd(&self, message: &mut Message) {
+        if !matches!(message.content, Content::Image { .. }) {
+            return;
+        }
+        let Some(child) = self
+            .archive
+            .hd_image_child(message)
+            .ok()
+            .flatten()
+            .and_then(|id| self.archive.message(&message.chat, &id).ok().flatten())
+        else {
+            return;
+        };
+        let Content::Image { media: hd, .. } = child.content else {
+            return;
+        };
+        let path = hd.path.filter(|path| path.is_file());
+        self.emit(Event::HdCopy {
+            chat: message.chat.clone(),
+            message: message.id.clone(),
+            copy: crate::model::HdCopy {
+                id: child.id,
+                size: hd.size,
+                downloaded: path.is_some(),
+            },
+        });
+        if let Content::Image { media, .. } = &mut message.content
+            && path.is_some()
+        {
+            media.path = path;
+        }
+    }
+
+    /// Refreshes the standard photo when `id` is its HD copy.
+    pub(super) fn emit_hd_parent(&self, chat: &str, id: &str) {
+        let parent = self
+            .archive
+            .message(chat, id)
+            .ok()
+            .flatten()
+            .and_then(|message| self.archive.hd_image_parent_of(&message).ok().flatten());
+        if let Some(parent) = parent {
+            self.emit_message(chat, &parent);
+        }
+    }
+
     /// Complete only requests identified by the phone's response session id.
     pub(super) fn answer_older(
         &mut self,
@@ -100,7 +175,7 @@ impl Worker {
         let mut more = count > 0 && more_on_phone != Some(false);
         match self
             .archive
-            .messages(&archived_chat, Some((before_time, &before_id)), 501)
+            .visible_messages(&archived_chat, Some((before_time, &before_id)), 501)
         {
             Ok(mut messages) => {
                 if messages.len() > 500 {
@@ -116,7 +191,7 @@ impl Worker {
                     messages,
                     keep_states: Vec::new(),
                     older: true,
-                    complete: false,
+                    complete: crate::model::is_channel_id(&chat) && !more,
                 })
             }
             Err(error) => log::warn!("could not read older messages: {error}"),
@@ -204,6 +279,10 @@ impl Worker {
         before: Option<super::PageKey>,
     ) {
         if self.archive_cleanup_failed {
+            return;
+        }
+        if crate::model::is_channel_id(&chat) {
+            self.fetch_older_channel_posts(chat, request, before);
             return;
         }
 
@@ -298,7 +377,18 @@ impl Worker {
         if before.is_none() {
             self.emit_pin(&chat);
         }
-        self.send_page(&chat, before.clone(), request);
+        if before.is_none() {
+            self.newsletter_history_end = false;
+            if crate::model::is_channel_id(&chat) {
+                self.newsletter_open_chat = Some(chat.clone());
+            } else {
+                self.newsletter_open_chat = None;
+            }
+        }
+        self.send_page(&chat, before.clone(), Some(request));
+        if before.is_none() && crate::model::is_channel_id(&chat) {
+            self.on_open_channel(&chat);
+        }
         if before.is_none() && ChatKind::from_id(&chat) == ChatKind::Group {
             self.request_group_info(&chat, false);
         }
@@ -322,7 +412,7 @@ impl Worker {
         &mut self,
         chat: &ChatId,
         before: Option<super::PageKey>,
-        request: u64,
+        request: Option<u64>,
     ) {
         if self.withhold(WithheldPage::Page(chat.clone(), before.clone(), request)) {
             return;
@@ -333,26 +423,35 @@ impl Worker {
             ));
             return;
         }
-        match self.archive.messages(
+        match self.archive.visible_messages(
             chat,
             before.as_ref().map(|(time, id)| (*time, id.as_str())),
             PAGE + 1,
         ) {
             Ok(mut messages) => {
-                let complete = messages.len() <= PAGE;
-                if !complete {
+                let local_end = messages.len() <= PAGE;
+                if !local_end {
                     messages.remove(0);
+                }
+                let remote_pending = self.newsletter_open_chat.as_ref() == Some(chat)
+                    && !self.newsletter_history_end;
+                if remote_pending
+                    && messages.is_empty()
+                    && let (Some(key), Some(request)) = (before.as_ref(), request)
+                {
+                    self.fetch_older_channel_posts(chat.clone(), request, Some(key.clone()));
+                    return;
                 }
                 for message in &mut messages {
                     self.polish(message);
                 }
                 self.emit(Event::Messages {
-                    request: Some(request),
+                    request,
                     chat: chat.clone(),
                     messages,
                     keep_states: Vec::new(),
                     older: before.is_some(),
-                    complete,
+                    complete: local_end && !remote_pending,
                 });
             }
             Err(error) => self.emit(Event::Error(format!("Could not read the chat: {error}"))),

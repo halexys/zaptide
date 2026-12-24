@@ -26,6 +26,7 @@ pub(super) fn attach_dropped(application: &mut NativeApplication, paths: Vec<std
             .document_attachments
             .remove(&(chat.clone(), path.clone()));
     }
+    warn_oversized_videos(application, &paths, false);
     application
         .pending_attachments
         .entry(chat)
@@ -68,13 +69,13 @@ pub(super) fn pick_attachments(
         filter.set_name(Some(&gettext("Photos and videos")));
         filter.add_mime_type("image/*");
         filter.add_mime_type("video/*");
-        ("Gallery", Some(filter))
+        (gettext("Gallery"), Some(filter))
     } else {
-        ("Send files as documents", None)
+        (gettext("Send files as documents"), None)
     };
     let request = application.portals.open_files(
         Some(&application.window),
-        title,
+        &title,
         filter.as_ref(),
         move |result| {
             if let Some(id) = callback_request_id.get() {
@@ -123,6 +124,7 @@ pub(super) fn attachments_picked(
             application.document_attachments.remove(&key);
         }
     }
+    warn_oversized_videos(application, &paths, documents);
     application
         .pending_attachments
         .entry(chat)
@@ -131,8 +133,43 @@ pub(super) fn attachments_picked(
     application.composer_view.model().focus_text_view();
 }
 
+/// Toasts once per staged video over the warning size, through the same
+/// toast the rest of the app uses. Documents are exempt: their limit is a
+/// different, still unverified figure.
+fn warn_oversized_videos(
+    application: &NativeApplication,
+    paths: &[std::path::PathBuf],
+    documents: bool,
+) {
+    if documents {
+        return;
+    }
+    for path in paths {
+        if !gtk::gio::content_type_guess(Some(path), None)
+            .0
+            .starts_with("video/")
+        {
+            continue;
+        }
+        let Ok(size) = std::fs::metadata(path).map(|metadata| metadata.len()) else {
+            continue;
+        };
+        if size > crate::model::status::CHAT_VIDEO_WARNING_BYTES {
+            application.toast(
+                &gettext("This video is {size}. Videos over {limit} may fail to send.")
+                    .replace("{size}", &crate::util::bytes(size))
+                    .replace(
+                        "{limit}",
+                        &crate::util::bytes(crate::model::status::CHAT_VIDEO_WARNING_BYTES),
+                    ),
+            );
+        }
+    }
+}
+
 pub(super) fn clear_attachments(application: &mut NativeApplication) {
     if let Some(chat) = &application.open_chat.active_chat {
+        application.send_hd.remove(chat);
         application.pending_attachments.remove(chat);
         application.pending_clipboard_images.remove(chat);
     }

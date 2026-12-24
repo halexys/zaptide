@@ -1,7 +1,7 @@
 use super::*;
 use relm4::ComponentController;
 
-const SECTIONS: [&str; 3] = ["chats", "archived", "calls"];
+const SECTIONS: [&str; 3] = ["chats", "status", "calls"];
 const CLICK_AND_ITS_TWO_SYNCS: usize = 3;
 
 fn find_toggle_group(widget: &gtk::Widget) -> Option<adw::ToggleGroup> {
@@ -50,13 +50,13 @@ fn spin(duration: std::time::Duration) {
 
 /// Run under a display, as the only display test of the process because it
 /// registers the application:
-/// `GDK_BACKEND=x11 GSETTINGS_BACKEND=memory xvfb-run -a cargo test --lib
+/// `.github/tests/run-wayland --input cargo test --lib
 /// every_sidebar_section_switch -- --ignored`.
 #[test]
 #[ignore = "needs a display"]
 fn every_sidebar_section_switch_settles_on_the_chosen_section() {
     let data = tempfile::tempdir().unwrap();
-    let _app: RelmApp<Input> = RelmApp::new("dev.luminusos.ZapTide.SidebarSections");
+    let _app: RelmApp<Input> = RelmApp::new("org.luminusos.ZapTide.SidebarSections");
     let app = NativeApplication::builder().launch(Init {
         dirs: crate::paths::AppDirs::under(data.path()),
     });
@@ -83,10 +83,11 @@ fn every_sidebar_section_switch_settles_on_the_chosen_section() {
         let model = app.model();
         assert_eq!(model.calls.tab, section == "calls", "{from} to {section}");
         assert_eq!(
-            model.showing_archived(),
-            section == "archived",
+            model.status_ui.tab,
+            section == "status",
             "{from} to {section}"
         );
+        assert!(!model.showing_archived(), "{from} to {section}");
     };
     let mut current = "chats";
     for from in SECTIONS {

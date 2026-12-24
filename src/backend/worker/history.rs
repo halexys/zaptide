@@ -9,6 +9,8 @@ pub(super) struct ParsedHistory {
     pub(super) lids: Vec<(String, String)>,
     /// Recent phone stickers included with history sync.
     pub(super) stickers: Vec<wa::StickerMetadata>,
+    /// Favorite phone stickers included with history sync.
+    pub(super) favorite_stickers: Vec<wa::StickerMetadata>,
 }
 
 pub(super) struct ParsedChat {
@@ -127,6 +129,7 @@ pub(super) fn parse_history(compressed: &[u8]) -> Result<ParsedHistory, String> 
         push_names,
         lids,
         stickers: remainder.recent_stickers,
+        favorite_stickers: remainder.favorite_stickers,
     })
 }
 
@@ -577,11 +580,34 @@ impl Worker {
             };
             if let Err(_error) = self.archive.upsert_phone_sticker(
                 &hash,
-                &sticker.encode_to_vec(),
+                &stickers::sticker_download_metadata(sticker),
                 seconds(sticker.last_sticker_sent_ts.unwrap_or(0)),
                 sticker.weight.unwrap_or(0.0),
             ) {
                 log::warn!("could not store a sticker");
+            }
+        }
+        if !parsed.favorite_stickers.is_empty() {
+            effects.stickers_dirty = true;
+            log::info!(
+                "the phone listed {} favorite stickers",
+                parsed.favorite_stickers.len()
+            );
+        }
+        for sticker in &parsed.favorite_stickers {
+            let Some(hash) = sticker_hash(
+                sticker.file_sha256.as_deref(),
+                sticker.file_enc_sha256.as_deref(),
+            ) else {
+                continue;
+            };
+            if let Err(_error) = self.archive.set_phone_sticker_favorite(
+                &hash,
+                &stickers::sticker_download_metadata(sticker),
+                seconds(sticker.last_sticker_sent_ts.unwrap_or(0)),
+                true,
+            ) {
+                log::warn!("could not store a favorite sticker");
             }
         }
         for chat in &parsed.chats {
@@ -757,6 +783,7 @@ impl Worker {
                         },
                         from_me,
                         emoji,
+                        count: None,
                     })
                     .collect();
                 let quoted = message.quoted.map(|quoted| {
@@ -826,6 +853,7 @@ impl Worker {
                         continue;
                     }
                 }
+                self.index_hd_image(&id, &row.id, &raw)?;
                 refresh_pin |= pin_targets.contains(&row.id);
                 if row.from_me
                     && matches!(
