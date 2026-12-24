@@ -30,7 +30,7 @@ impl Worker {
         };
         let sender = self.wa_sender.clone();
         let bot = Bot::builder()
-            .with_backend(store.clone())
+            .with_backend(store)
             .with_transport_factory(transport)
             // The window owns presence; see `worker::presence`.
             .with_presence_policy(PresencePolicy::Manual)
@@ -50,7 +50,6 @@ impl Worker {
                 self.spawn_presence(handle.client());
                 self.client = Some(handle.client());
                 self.custom_lists.client = self.client.clone();
-                self.set_list_recovery_store(store);
                 self.handle = Some(handle);
                 self.refresh_custom_lists().await;
                 self.set_status(LinkStatus::Connecting);
@@ -130,7 +129,6 @@ impl Worker {
             return;
         }
         let cleanup_result = {
-            self.wait_for_list_recovery().await;
             let _cache_guard = self.session_cache_lock.lock().await;
             clear_logged_out_data(&self.dirs, &self.archive)
         };
@@ -181,7 +179,6 @@ impl Worker {
         }
         self.identity.lid_to_pn.clear();
         self.identity.contacts.clear();
-        self.identity.address_book.clear();
         self.group_info.group_info_requested.clear();
         self.group_info.group_info_queue.clear();
         self.group_info.group_info_tries.clear();
@@ -205,7 +202,6 @@ impl Worker {
         self.avatar_generations.clear();
         self.sticker_fetches.clear();
         self.sticker_downloads.clear();
-        self.clear_statuses();
         self.identity.me_pn = None;
         self.identity.me_lid = None;
         self.identity.me_name = None;
