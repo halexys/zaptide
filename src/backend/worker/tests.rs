@@ -4607,6 +4607,11 @@ async fn stale_download_does_not_release_replacement_picker_request() {
             );
             assert!(!destination.exists());
         }
+        assert_eq!(
+            worker.sticker_failures.contains(&current_key),
+            !current_success,
+            "a failed picker sticker must not be fetched again on the next refresh"
+        );
         assert!(events.try_recv().is_err());
         assert!(worker.stickers_dirty);
         worker.flush_stickers();

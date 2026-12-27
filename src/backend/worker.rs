@@ -956,6 +956,9 @@ struct Worker {
     sticker_fetches: HashSet<String>,
     /// Active chat-sticker downloads by chat, message id, and raw fingerprint.
     sticker_downloads: HashSet<(ChatId, String, [u8; 32])>,
+    /// Picker stickers whose download failed this session; retrying them on
+    /// every refresh re-downloaded the same files in a loop.
+    sticker_failures: HashSet<(ChatId, String, [u8; 32])>,
     stickers_dirty: bool,
     /// Live status updates by sender, mirrored in the encrypted archive.
     statuses: StatusStore,
@@ -1205,6 +1208,7 @@ impl Worker {
             avatar_preview_permits: Arc::new(tokio::sync::Semaphore::new(1)),
             sticker_fetches: HashSet::new(),
             sticker_downloads: HashSet::new(),
+            sticker_failures: HashSet::new(),
             stickers_dirty: false,
             statuses: StatusStore::default(),
             deferred_downloads: Vec::new(),

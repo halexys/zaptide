@@ -201,6 +201,7 @@ impl Worker {
         self.avatar_generations.clear();
         self.sticker_fetches.clear();
         self.sticker_downloads.clear();
+        self.sticker_failures.clear();
         self.clear_statuses();
         self.identity.me_pn = None;
         self.identity.me_lid = None;

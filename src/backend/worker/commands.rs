@@ -1671,12 +1671,19 @@ impl Worker {
                         }
                     }
                 }
+                let picker_ok = result.is_ok();
+                let picker_key = (chat.clone(), id.clone(), raw_fingerprint);
                 self.emit(Event::Media {
                     chat,
                     message: id,
                     result,
                 });
                 if for_picker {
+                    // The next refresh skips this sticker instead of fetching
+                    // it again, which looped on files that never validate.
+                    if !picker_ok {
+                        self.sticker_failures.insert(picker_key);
+                    }
                     self.stickers_dirty = true;
                 }
             }

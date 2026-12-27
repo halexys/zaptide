@@ -82,10 +82,8 @@ impl Worker {
                         continue;
                     };
                     let fingerprint = message_raw_fingerprint(&raw);
-                    if self
-                        .sticker_downloads
-                        .insert((chat.clone(), id.clone(), fingerprint))
-                    {
+                    let key = (chat.clone(), id.clone(), fingerprint);
+                    if !self.sticker_failures.contains(&key) && self.sticker_downloads.insert(key) {
                         spawned += 1;
                         self.download(chat, id);
                     }
@@ -107,10 +105,8 @@ impl Worker {
                         continue;
                     };
                     let fingerprint = message_raw_fingerprint(&raw);
-                    if self
-                        .sticker_downloads
-                        .insert((chat.clone(), id.clone(), fingerprint))
-                    {
+                    let key = (chat.clone(), id.clone(), fingerprint);
+                    if !self.sticker_failures.contains(&key) && self.sticker_downloads.insert(key) {
                         spawned += 1;
                         self.download(chat, id);
                     }
@@ -130,10 +126,8 @@ impl Worker {
                         continue;
                     };
                     let fingerprint = message_raw_fingerprint(&raw);
-                    if self
-                        .sticker_downloads
-                        .insert((chat.clone(), id.clone(), fingerprint))
-                    {
+                    let key = (chat.clone(), id.clone(), fingerprint);
+                    if !self.sticker_failures.contains(&key) && self.sticker_downloads.insert(key) {
                         spawned += 1;
                         self.download(chat, id);
                     }
