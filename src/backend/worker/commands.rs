@@ -1672,6 +1672,18 @@ impl Worker {
                     }
                 }
                 let picker_ok = result.is_ok();
+                if for_picker && let Err(failure) = &result {
+                    let age_days = self
+                        .archive
+                        .message(&chat, &id)
+                        .ok()
+                        .flatten()
+                        .map(|row| (crate::util::now() - row.timestamp) / 86_400);
+                    log::info!(
+                        "picker sticker download failed (message age {age_days:?} days): {}",
+                        crate::util::redact_digits(&format!("{failure:?}"))
+                    );
+                }
                 let picker_key = (chat.clone(), id.clone(), raw_fingerprint);
                 self.emit(Event::Media {
                     chat,
